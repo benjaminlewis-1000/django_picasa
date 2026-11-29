@@ -17,7 +17,8 @@ from datetime import datetime, timedelta
 
 from django.conf import settings
 from django.core.cache import cache
-from django.db.models import Aggregate, Count, FloatField, Q
+from django.db import connection
+from django.db.models import Count
 from django.db.models.functions import TruncMonth, TruncWeek, TruncYear
 from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
@@ -46,36 +47,52 @@ MAX_PERIODS = 520
 # to a single GROUP BY) on every single tool open. Shared across all
 # viewers/devices (Redis-backed CACHES, see picasa/settings.py) -- no
 # explicit invalidation; it just expires.
-PEOPLE_CACHE_KEY = 'media_timeline:people:v1'
+PEOPLE_CACHE_KEY = 'media_timeline:people:v2'
 PEOPLE_CACHE_TTL_SECONDS = 600
 COUNTS_CACHE_TTL_SECONDS = 300
 
-
-class PercentileCont(Aggregate):
-    """PERCENTILE_CONT(p) WITHIN GROUP (ORDER BY expr) -- Django has no
-    built-in wrapper for this Postgres aggregate."""
-    function = 'PERCENTILE_CONT'
-    template = '%(function)s(%(percentile)s) WITHIN GROUP (ORDER BY %(expressions)s)'
-
-    def __init__(self, expression, percentile=0.5, **extra):
-        super().__init__(expression, percentile=percentile, output_field=FloatField(), **extra)
+# How many of a person's earliest valid-dated faces to discard as
+# potential outliers (a stuck camera clock, a bad scan date) before
+# taking the minimum of what's left.
+#
+# Originally this used PERCENTILE_CONT(0.05) -- trim the earliest 5% of
+# the person's *entire* gallery. That's wrong for exactly the case it
+# was meant to guard against: it trims proportionally to gallery size,
+# not to how many outliers actually exist. Found 2026-11-28 on real
+# data -- Benjamin Lewis has a genuine, real cluster of 1990-93 scanned
+# baby photos (dozens of faces per batch, clearly real captures, not
+# noise), but they're under 5% of his ~30k total valid-dated faces
+# (most of which are from 2002 onward) -- the 5th-percentile cutoff
+# discarded that entire real cluster and landed in late 2002 instead.
+# Jessica Lewis has far fewer total faces, so her 5th-percentile cutoff
+# landed earlier in absolute terms even though her real earliest photos
+# are later than Benjamin's -- an artifact of gallery size, not history,
+# and exactly the "Jessica shows before Benjamin" bug the user reported.
+#
+# A small FIXED count instead of a percentage doesn't have this
+# failure mode: a real batch of dozens of scanned photos survives
+# trimming 5 regardless of how large the rest of the gallery is, while
+# a handful of genuinely isolated bad-clock dates (the actual target)
+# still gets removed.
+OUTLIER_TRIM_COUNT = 5
 
 
 class MediaTimelinePeopleView(APIView):
     """GET /api/media_timeline/people/ -- every person with at least one
-    declared (confirmed) face, plus a 5th-percentile "earliest valid date"
-    (Unix seconds) computed only from faces whose source file's
-    dateTakenValid is True -- a single junk EXIF/placeholder date (e.g. the
-    1899 default) shouldn't be able to drag a percentile-trimmed estimate
-    around, so it's excluded outright rather than just trimmed by rank.
-    earliest_valid_date_utc is null for a person with declared faces but no
-    valid-dated ones -- frontend sorts those last.
+    declared (confirmed) face, plus an outlier-trimmed "earliest valid
+    date" (Unix seconds) computed only from faces whose source file's
+    dateTakenValid is True -- a junk EXIF/placeholder date (e.g. the 1899
+    default) shouldn't be able to drag the estimate around, so it's
+    excluded outright rather than just trimmed by rank. See
+    OUTLIER_TRIM_COUNT above for why this is a fixed count, not a
+    percentile. earliest_valid_date_utc is null for a person with fewer
+    than 1 valid-dated declared face -- frontend sorts those last.
 
-    Two plain queries, not one Person-queryset Subquery annotation --
-    a correlated Subquery runs once per outer row (895 real people ->
-    895 separate percentile_cont executions, measured at ~4.7s on real
-    data). A single GROUP BY lets Postgres compute every person's
-    percentile in one pass instead (measured ~0.1s on the same data)."""
+    Raw SQL (a window-function ROW_NUMBER/COUNT per person, then a
+    single GROUP BY MIN over the untrimmed rows) rather than a Django
+    ORM Subquery-per-row annotation -- a correlated Subquery runs once
+    per outer row (895 real people -> 895 separate executions, measured
+    at ~4.7s on real data). This is one query, measured ~0.1-0.2s."""
     permission_classes = (IsAuthenticated,)
 
     def get(self, request):
@@ -86,15 +103,30 @@ class MediaTimelinePeopleView(APIView):
         return Response(data)
 
     def _compute(self, request):
-        earliest_rows = (
-            Face.objects.filter(declared_name__isnull=False)
-            .filter(Q(source_image_file__dateTakenValid=True) | Q(source_video_file__dateTakenValid=True))
-            .exclude(declared_name__person_name__in=settings.IGNORED_NAMES)
-            .order_by()
-            .values('declared_name_id')
-            .annotate(earliest=PercentileCont('dateTakenUTC', percentile=0.05))
-        )
-        earliest_by_person = {r['declared_name_id']: r['earliest'] for r in earliest_rows}
+        ignored_names = tuple(settings.IGNORED_NAMES)
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                WITH ranked AS (
+                    SELECT f.declared_name_id,
+                           f."dateTakenUTC",
+                           ROW_NUMBER() OVER (
+                               PARTITION BY f.declared_name_id ORDER BY f."dateTakenUTC" ASC
+                           ) AS rn,
+                           COUNT(*) OVER (PARTITION BY f.declared_name_id) AS cnt
+                    FROM face_manager_face f
+                    INNER JOIN face_manager_person per ON f.declared_name_id = per.id
+                    LEFT OUTER JOIN filepopulator_imagefile img ON f.source_image_file_id = img.id
+                    LEFT OUTER JOIN filepopulator_videofile vid ON f.source_video_file_id = vid.id
+                    WHERE f.declared_name_id IS NOT NULL
+                      AND (img."dateTakenValid" OR vid."dateTakenValid")
+                      AND NOT (per.person_name = ANY(%s))
+                )
+                SELECT declared_name_id, MIN("dateTakenUTC") AS earliest
+                FROM ranked
+                WHERE rn > LEAST(%s, cnt - 1)
+                GROUP BY declared_name_id
+            """, [list(ignored_names), OUTLIER_TRIM_COUNT])
+            earliest_by_person = {row[0]: row[1] for row in cursor.fetchall()}
 
         people = (
             Person.objects.annotate(declared_count=Count('face_declared'))
