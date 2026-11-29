@@ -33,7 +33,7 @@ from django.utils.functional import SimpleLazyObject
 from face_manager.tasks import api_bulk_operation
 from time import sleep
 import api.serializers as api_ser
-from api.models import ScheduleRule, SlideshowConfig, resolve_active_slideshow_config
+from api.models import FrontendSetting, ScheduleRule, SlideshowConfig, resolve_active_slideshow_config
 from queue import Queue
 import base64
 import common
@@ -2395,6 +2395,32 @@ class ParameterViewSet(viewsets.ViewSet):
             instance.img_server_pw = None
         serializer = api_ser.ParameterSerializer(instance=instance, many=False)
         return Response(serializer.data)
+
+
+class FrontendSettingView(APIView):
+    """GET/PUT /api/frontend_settings/<key>/ -- generic small-value store
+    for frontend UI state that should follow the user across devices
+    (api.models.FrontendSetting). No per-user scoping -- this app has no
+    account concept beyond Authelia's SSO gate, so one shared row per key
+    is the right model. GET 404s if the key was never set (frontend should
+    treat that the same as "nothing saved yet", not an error)."""
+    permission_classes = (IsAuthenticated,)
+
+    def get(self, request, key, *args, **kwargs):
+        try:
+            setting = FrontendSetting.objects.get(key=key)
+        except FrontendSetting.DoesNotExist:
+            return render_404(request, f'No frontend setting saved for key "{key}".')
+        return Response({'key': setting.key, 'value': setting.value})
+
+    def put(self, request, key, *args, **kwargs):
+        if 'value' not in request.data:
+            return render_404(request, 'Body must include "value".')
+        setting, _ = FrontendSetting.objects.update_or_create(
+            key=key, defaults={'value': request.data['value']}
+        )
+        return Response({'key': setting.key, 'value': setting.value})
+
 
 class CsrfCookieView(APIView):
     """GET /api/csrf/ -- exists purely to make Django issue a `csrftoken`

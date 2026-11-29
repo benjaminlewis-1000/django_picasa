@@ -7,6 +7,7 @@ from api import geocode_views
 from api import upload_views
 from api import photos_watch_views
 from api import rotation_review_views
+from api import media_timeline_views
 from django.urls import path
 from rest_framework.authtoken.views import obtain_auth_token  # <-- Here
 
@@ -80,4 +81,7 @@ urlpatterns = [
     path(r'google_photos/watch/<int:album_id>/session/init/', photos_watch_views.WatchedAlbumSessionInitView.as_view(), name='google_photos_session_init'),
     path(r'google_photos/watch/<int:album_id>/session/<str:session_id>/poll/', photos_watch_views.WatchedAlbumSessionPollView.as_view(), name='google_photos_session_poll'),
     path(r'google_photos/watch/<int:album_id>/session/<str:session_id>/complete/', photos_watch_views.WatchedAlbumSessionCompleteView.as_view(), name='google_photos_session_complete'),
+    path(r'media_timeline/people/', media_timeline_views.MediaTimelinePeopleView.as_view(), name='media_timeline_people'),
+    path(r'media_timeline/counts/', media_timeline_views.MediaTimelineCountsView.as_view(), name='media_timeline_counts'),
+    path(r'frontend_settings/<str:key>/', views.FrontendSettingView.as_view(), name='frontend_setting'),
 ]

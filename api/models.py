@@ -231,3 +231,21 @@ class GooglePhotosSyncedItem(models.Model):
 
     def __str__(self):
         return f"GooglePhotosSyncedItem({self.google_media_item_id}, {self.filename!r})"
+
+
+class FrontendSetting(models.Model):
+    """Generic key/value store for small bits of frontend UI state that
+    should follow the user across devices/browsers rather than living in
+    localStorage - there's no multi-user/account concept in this app
+    (Authelia is just an SSO gate), so one shared row per key is enough,
+    no user FK needed. First consumer: the Tools tab's Media Timeline
+    person/granularity selection (api/media_timeline_views.py). Deliberately
+    generic (not a one-off MediaTimelineSelection model) so the next
+    "remember this across devices" need reuses this instead of growing a
+    new bespoke model each time."""
+    key = models.CharField(max_length=128, unique=True)
+    value = models.JSONField()
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"FrontendSetting({self.key!r})"
