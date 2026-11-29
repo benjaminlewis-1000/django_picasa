@@ -16,7 +16,7 @@
 from datetime import datetime, timedelta
 
 from django.conf import settings
-from django.db.models import Aggregate, Count, FloatField, OuterRef, Q, Subquery
+from django.db.models import Aggregate, Count, FloatField, Q
 from django.db.models.functions import TruncMonth, TruncWeek, TruncYear
 from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
@@ -57,38 +57,39 @@ class MediaTimelinePeopleView(APIView):
     1899 default) shouldn't be able to drag a percentile-trimmed estimate
     around, so it's excluded outright rather than just trimmed by rank.
     earliest_valid_date_utc is null for a person with declared faces but no
-    valid-dated ones -- frontend sorts those last."""
+    valid-dated ones -- frontend sorts those last.
+
+    Two plain queries, not one Person-queryset Subquery annotation --
+    a correlated Subquery runs once per outer row (895 real people ->
+    895 separate percentile_cont executions, measured at ~4.7s on real
+    data). A single GROUP BY lets Postgres compute every person's
+    percentile in one pass instead (measured ~0.1s on the same data)."""
     permission_classes = (IsAuthenticated,)
 
     def get(self, request):
-        earliest_sq = (
-            Face.objects.filter(
-                declared_name=OuterRef('pk'),
-            )
-            .filter(
-                Q(source_image_file__dateTakenValid=True) | Q(source_video_file__dateTakenValid=True)
-            )
+        earliest_rows = (
+            Face.objects.filter(declared_name__isnull=False)
+            .filter(Q(source_image_file__dateTakenValid=True) | Q(source_video_file__dateTakenValid=True))
+            .exclude(declared_name__person_name__in=settings.IGNORED_NAMES)
             .order_by()
-            .values('declared_name')
-            .annotate(e=PercentileCont('dateTakenUTC', percentile=0.05))
-            .values('e')
+            .values('declared_name_id')
+            .annotate(earliest=PercentileCont('dateTakenUTC', percentile=0.05))
         )
+        earliest_by_person = {r['declared_name_id']: r['earliest'] for r in earliest_rows}
 
         people = (
-            Person.objects.annotate(
-                declared_count=Count('face_declared'),
-                earliest_valid_date_utc=Subquery(earliest_sq, output_field=FloatField()),
-            )
+            Person.objects.annotate(declared_count=Count('face_declared'))
             .filter(declared_count__gt=0)
             .exclude(person_name__in=settings.IGNORED_NAMES)
             .order_by('person_name')
+            .values('id', 'person_name')
         )
 
         data = [
             {
-                'id': p.id,
-                'person_name': p.person_name,
-                'earliest_valid_date_utc': p.earliest_valid_date_utc,
+                'id': p['id'],
+                'person_name': p['person_name'],
+                'earliest_valid_date_utc': earliest_by_person.get(p['id']),
             }
             for p in people
         ]
