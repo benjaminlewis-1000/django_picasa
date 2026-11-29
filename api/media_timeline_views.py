@@ -16,6 +16,7 @@
 from datetime import datetime, timedelta
 
 from django.conf import settings
+from django.core.cache import cache
 from django.db.models import Aggregate, Count, FloatField, Q
 from django.db.models.functions import TruncMonth, TruncWeek, TruncYear
 from django.utils import timezone
@@ -37,6 +38,17 @@ GRANULARITY_TRUNC = {
 # UI chart, not an export; keeps one bad client-side input from asking for
 # a 50-year weekly series.
 MAX_PERIODS = 520
+
+# Declared-face composition across the whole library changes slowly
+# (a handful of confirms/reassignments at a time, not a firehose) -- a
+# short go-stale window is a fine tradeoff against repaying the people
+# query's real cost (measured ~2s for 895 people even after switching it
+# to a single GROUP BY) on every single tool open. Shared across all
+# viewers/devices (Redis-backed CACHES, see picasa/settings.py) -- no
+# explicit invalidation; it just expires.
+PEOPLE_CACHE_KEY = 'media_timeline:people:v1'
+PEOPLE_CACHE_TTL_SECONDS = 600
+COUNTS_CACHE_TTL_SECONDS = 300
 
 
 class PercentileCont(Aggregate):
@@ -67,6 +79,13 @@ class MediaTimelinePeopleView(APIView):
     permission_classes = (IsAuthenticated,)
 
     def get(self, request):
+        data = cache.get(PEOPLE_CACHE_KEY)
+        if data is None:
+            data = self._compute(request)
+            cache.set(PEOPLE_CACHE_KEY, data, PEOPLE_CACHE_TTL_SECONDS)
+        return Response(data)
+
+    def _compute(self, request):
         earliest_rows = (
             Face.objects.filter(declared_name__isnull=False)
             .filter(Q(source_image_file__dateTakenValid=True) | Q(source_video_file__dateTakenValid=True))
@@ -85,7 +104,7 @@ class MediaTimelinePeopleView(APIView):
             .values('id', 'person_name')
         )
 
-        data = [
+        return [
             {
                 'id': p['id'],
                 'person_name': p['person_name'],
@@ -93,7 +112,6 @@ class MediaTimelinePeopleView(APIView):
             }
             for p in people
         ]
-        return Response(data)
 
 
 def _period_delta(granularity, n):
@@ -188,6 +206,17 @@ class MediaTimelineCountsView(APIView):
             end = timezone.now()
             start = end - _period_delta(granularity, n_periods)
 
+        # Keyed on the exact resolved params (not raw query string) so a
+        # cosmetically different request (different id order, n_periods
+        # vs. an equivalent explicit start/end) doesn't needlessly miss.
+        cache_key = (
+            f"media_timeline:counts:v1:{','.join(str(i) for i in sorted(person_ids))}:"
+            f"{granularity}:{start.isoformat()}:{end.isoformat()}"
+        )
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return Response(cached)
+
         bucket_list = _build_bucket_list(granularity, start, end)
         labels = [b[0] for b in bucket_list]
 
@@ -206,4 +235,6 @@ class MediaTimelineCountsView(APIView):
                 'counts': counts,
             })
 
-        return Response({'buckets': labels, 'series': series})
+        result = {'buckets': labels, 'series': series}
+        cache.set(cache_key, result, COUNTS_CACHE_TTL_SECONDS)
+        return Response(result)
