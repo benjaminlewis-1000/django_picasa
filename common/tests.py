@@ -44,6 +44,24 @@ class OpenImgOrientedTests(TestCase):
         after = len(os.listdir(fd_dir))
         self.assertLessEqual(after - before, 5, f"fd count grew from {before} to {after}")
 
+    def test_rgba_image_decodes_to_plain_3_channel_rgb(self):
+        # Regression test for a real production incident (2026-11-28):
+        # a real file on disk named "Critical Path Logo.jpg" is actually
+        # RGBA, not RGB -- only 'L' (grayscale) was ever converted to
+        # RGB here, so an RGBA/P/CMYK source silently returned a 4 (or
+        # other non-3) channel array, crashing every downstream consumer
+        # that assumes 3 channels. This crashed audit_image_rotation_ml
+        # on this exact file every single scheduled run for 6 days.
+        path = os.path.join(self._scratch_dir(), "rgba.png")
+        Image.new("RGBA", (10, 12), (10, 20, 30, 128)).save(path)
+        arr = open_img_oriented(path, as_numpy=True)
+        self.assertEqual(arr.shape, (12, 10, 3))
+
+    @staticmethod
+    def _scratch_dir():
+        import tempfile
+        return tempfile.mkdtemp()
+
     def test_reads_normal_jpeg_as_numpy(self):
         path = f"{settings.FILEPOPULATOR_VAL_DIRECTORY}/naming/good/1.JPG"
         arr = open_img_oriented(path, as_numpy=True)

@@ -156,8 +156,19 @@ def open_img_oriented(filename: str, as_numpy: bool, extra_rotation_degrees=None
     # function actually honors its documented "returns None on failure"
     # contract instead of raising partway through.
     try:
-        if image.mode == 'L':
-            # If a grayscale image, convert to 3-channel "RGB"
+        if image.mode != 'RGB':
+            # Grayscale ('L'), RGBA (alpha, flattened away), palette ('P'),
+            # CMYK, etc. -- every consumer of this function's as_numpy
+            # output assumes a plain 3-channel RGB array (face detection,
+            # thumbnailing, the rotation classifier's ImageNet-normalized
+            # tensor). Previously only 'L' was handled; an RGBA/P/CMYK
+            # source silently passed through with the wrong channel count
+            # (the as_numpy assert below only checks ndim==3, which an
+            # RGBA array already satisfies) -- confirmed in production
+            # 2026-11-28: a mislabeled-.jpg RGBA file (Critical Path
+            # Logo.jpg) crashed every single audit_image_rotation_ml run
+            # for 6 days straight on the same image, making zero forward
+            # progress on the backlog.
             image = image.convert('RGB')
 
         for orientation in ExifTags.TAGS.keys():
