@@ -397,6 +397,30 @@ class PersonViewSet(viewsets.GenericViewSet):
         js = {'success': True, 'person_name': person.person_name}
         return HttpResponse(json.dumps(js), content_type='application/json')
 
+    @action(detail=True, methods=['put'])
+    def set_birth_date(self, request, pk=None):
+        # Accessible as <root>/api/people/<person_id>/set_birth_date/
+        # Accept: HTML PUT, body: {"birth_date": "YYYY-MM-DD"} or
+        # {"birth_date": null} to clear it. Optional/manually-entered
+        # (Person.birth_date's own docstring) - clearing is a normal,
+        # supported action, not an error case.
+        person = self.get_object()
+
+        raw_value = request.data.get('birth_date')
+        if raw_value in (None, ''):
+            person.birth_date = None
+        else:
+            try:
+                person.birth_date = datetime.strptime(raw_value, '%Y-%m-%d').date()
+            except ValueError:
+                js = {'success': False, 'error': 'birth_date must be in YYYY-MM-DD format.'}
+                return HttpResponse(json.dumps(js), content_type='application/json', status=400)
+
+        person.save()
+
+        js = {'success': True, 'birth_date': person.birth_date.isoformat() if person.birth_date else None}
+        return HttpResponse(json.dumps(js), content_type='application/json')
+
 class PersonListView(APIView):
     permission_classes = (IsAuthenticated,)
     def get(self, request, *args, **kwargs):
@@ -447,6 +471,7 @@ class PersonListView(APIView):
             p_dict['id'] = p.id
             p_dict['person_name'] = p.person_name
             p_dict['further_images_unlikely'] = p.further_images_unlikely
+            p_dict['birth_date'] = p.birth_date.isoformat() if p.birth_date else None
 
             if p.person_name == settings.BLANK_FACE_NAME:
                 # Below-floor exclusion only (2026-11-12, per the user's own
