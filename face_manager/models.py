@@ -72,6 +72,16 @@ class Person(models.Model):
 
     gender = models.CharField(max_length=15, default="unknown")
 
+    # Optional, manually-entered -- there's no other source of this in
+    # the pipeline (EXIF/filename dates are about the PHOTO, not the
+    # person). Deliberately opt-in per person, not required: most people
+    # in this library will never have one set, only family the user
+    # actually cares to date (see api/media_timeline_views.py's
+    # earliest-valid-date feature, which this is a more precise,
+    # manually-curated complement to for the handful of people it's set
+    # on).
+    birth_date = models.DateField(null=True, blank=True, default=None)
+
     # Opt-in toggle (same DB-backed-config shape as CameraGpsBackfillConfig
     # -- frontend-editable, no deploy needed to change) -- when set, any
     # photo with a VALIDATED face for this person is eligible for GPS
