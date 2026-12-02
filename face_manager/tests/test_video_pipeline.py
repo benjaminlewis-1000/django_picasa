@@ -366,6 +366,71 @@ class VideoFaceSetBoxAndThumbnailOrphanTests(TestCase):
         self.assertTrue(os.path.isfile(second_thumbnail_path))
         self.assertNotEqual(first_thumbnail_path, second_thumbnail_path)
 
+    def test_regenerating_an_already_saved_faces_missing_thumbnail_survives(self):
+        # Regression test for a real, reproducible bug (2026-11-28, face
+        # 1128356; recurred 2026-12-02 via remediate_video_face_geometry's
+        # own missing-thumbnail recovery path, face 1100880, crashing with
+        # "Face thumbnail image does not exist on the OS"). Once face.id
+        # is set, thumb_filename is deterministic
+        # ("video{video_id}_group_{face.id}.jpg") -- Django's storage
+        # backend only appends a random de-dupe suffix when a file
+        # ALREADY EXISTS at that exact path, so regenerating a face whose
+        # thumbnail FILE IS MISSING (the DB's face_thumbnail.name still
+        # points at the deterministic path, but nothing is there) lands
+        # the new write on that exact same path with no collision to
+        # dodge -- making old_thumbnail_path (captured before the save)
+        # and the just-written file's path identical. The unconditional
+        # os.remove() used to delete the file this same call had just
+        # written, moments earlier.
+        # Step 1: initial creation -- face.id is still None here, so this
+        # lands on a "video{vid}_group_new_<random>.jpg" name (matches
+        # the real pipeline's own first-save-ever shape).
+        self.extractor._set_face_box_and_thumbnail(
+            self.face, self.frame, (10, 10, 60, 60), kps=[[35, 35]] * 5,
+        )
+        self.face.save()  # assigns a real face.id
+
+        # This test's own MEDIA_ROOT is never cleaned between test runs
+        # (shared across every test class in this file) -- a leftover
+        # file from an earlier run at this exact deterministic path would
+        # make Django's storage dodge it with a random suffix instead of
+        # landing on the same path, defeating the whole point of this
+        # test. Clear it explicitly so step 2 below is guaranteed clean.
+        deterministic_name = f'video{self.video.id}_group_{self.face.id}.jpg'
+        deterministic_rel_path = f'face_thumbnails/{deterministic_name[:2]}/{deterministic_name[2]}/{deterministic_name}'
+        stale_path = os.path.join(settings.MEDIA_ROOT, deterministic_rel_path)
+        if os.path.isfile(stale_path):
+            os.remove(stale_path)
+
+        # Step 2: the real "re-pick" call (_classify_and_pick_thumbnail,
+        # on an already-saved face) -- face.id is now set, so THIS call
+        # lands on the deterministic "video{vid}_group_{id}.jpg" name
+        # that production faces actually carry going forward.
+        self.extractor._set_face_box_and_thumbnail(
+            self.face, self.frame, (15, 15, 65, 65), kps=[[40, 40]] * 5,
+        )
+        deterministic_path = self.face.face_thumbnail.path
+        self.assertTrue(os.path.isfile(deterministic_path))
+
+        # Simulate the real-world "missing thumbnail" state: the file
+        # vanishes from disk, but the DB row (and its face.id) are
+        # untouched -- exactly what remediate_video_face_geometry finds
+        # before attempting to regenerate it.
+        os.remove(deterministic_path)
+        self.assertFalse(os.path.isfile(deterministic_path))
+
+        # Step 3: the regeneration call -- face.id is unchanged, so
+        # thumb_filename is the SAME deterministic name as step 2, and
+        # since nothing exists there on disk right now, the storage
+        # backend writes it to that exact same path (no collision to
+        # dodge with a random suffix).
+        self.extractor._set_face_box_and_thumbnail(
+            self.face, self.frame, (20, 20, 70, 70), kps=[[45, 45]] * 5,
+        )
+
+        self.assertEqual(self.face.face_thumbnail.path, deterministic_path)
+        self.assertTrue(os.path.isfile(deterministic_path))
+
     def test_first_call_on_a_fresh_face_does_not_error(self):
         # No prior thumbnail exists yet -- must be a clean no-op, not a
         # crash trying to delete something that was never there.
