@@ -1495,7 +1495,22 @@ class VideoFaceExtractor(object):
         face.face_thumbnail.save(thumb_filename, ContentFile(temp_thumb.read()), save=False)
         temp_thumb.close()
 
-        if old_thumbnail_path:
+        # Confirmed real, reproducible bug (2026-11-28, face 1128356;
+        # recurred 2026-12-02 via remediate_video_face_geometry's own
+        # missing-thumbnail recovery path, face 1100880): when this is
+        # called to regenerate an EXISTING, already-saved face's
+        # thumbnail (face.id already set, not "new"), thumb_filename
+        # above is deterministic and identical to the face's prior
+        # filename -- so old_thumbnail_path (captured before the save)
+        # and the just-written new file's path are the SAME file. The
+        # unconditional os.remove() below used to delete the thumbnail
+        # it had just written moments earlier, leaving face.save()'s own
+        # existence check to fail with "Face thumbnail image does not
+        # exist on the OS". Only remove the old file when it's actually
+        # a DIFFERENT path from the one just saved -- true cleanup when
+        # a re-pick lands on a new random-suffixed filename, a safe
+        # no-op when (as here) the filename never changed.
+        if old_thumbnail_path and old_thumbnail_path != face.face_thumbnail.path:
             try:
                 os.remove(old_thumbnail_path)
             except FileNotFoundError:
