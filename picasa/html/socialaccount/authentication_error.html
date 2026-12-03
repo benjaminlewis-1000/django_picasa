@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign-in Error - FaceWire</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background-color: #fcfff7;
+      color: #3B3C3E;
+    }
+    .wrapper {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      padding: 24px;
+      box-sizing: border-box;
+    }
+    .card {
+      background-color: white;
+      border-radius: 8px;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
+      max-width: 440px;
+      width: 100%;
+      padding: 36px 32px;
+      text-align: center;
+    }
+    .icon {
+      font-size: 42px;
+      line-height: 1;
+      margin-bottom: 12px;
+    }
+    h1 {
+      font-size: 22px;
+      color: #197d9c;
+      margin: 0 0 12px;
+      text-shadow: 1px 1px #A9A9A9;
+    }
+    p {
+      font-size: 14px;
+      line-height: 1.5;
+      color: #555;
+      margin: 0 0 24px;
+    }
+    .switch-user-button {
+      display: inline-block;
+      border: none;
+      border-radius: 20px;
+      background-color: #197d9c;
+      color: white;
+      font-size: 14px;
+      font-weight: bold;
+      padding: 12px 26px;
+      cursor: pointer;
+    }
+    .switch-user-button:hover {
+      background-color: #3c91ab;
+    }
+    .switch-user-button:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+    .status-line {
+      margin-top: 14px;
+      font-size: 12px;
+      color: #999;
+      min-height: 14px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrapper">
+    <div class="card">
+      <div class="icon">&#9888;</div>
+      <h1>Something went wrong signing you in</h1>
+      <p>
+        We weren't able to finish signing you in. This may be a
+        permissions issue with your account, or a temporary problem.
+        Try logging out and back in - if it keeps happening, check with
+        whoever manages access.
+      </p>
+      <button id="switchUserBtn" class="switch-user-button" type="button">
+        Log out and try again
+      </button>
+      <div id="statusLine" class="status-line"></div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      var btn = document.getElementById('switchUserBtn');
+      var statusLine = document.getElementById('statusLine');
+      var AUTHELIA_LOGIN_URL = '/accounts/oidc/authelia/login/';
+
+      btn.addEventListener('click', function () {
+        btn.disabled = true;
+        statusLine.textContent = 'Logging out...';
+        fetch('/api/clean_logout/', {
+          method: 'POST',
+          credentials: 'include'
+        }).catch(function () {
+          // Best-effort - fall through to the login redirect regardless,
+          // same as the SPA's own logout button does (CleanLogoutView
+          // already swallows an unreachable Authelia on its own side).
+        }).then(function () {
+          window.location.href = AUTHELIA_LOGIN_URL;
+        });
+      });
+    })();
+  </script>
+</body>
+</html>
