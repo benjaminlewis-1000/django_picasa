@@ -570,8 +570,9 @@ class FaceExtractor(object):
                     # was a false-alarm log line, not a real failure.
                     if below_collection_floor(img_obj.directory.collection, face.det_score, face.relative_size):
                         continue
-                    assert face.face_encoding_512 is not None
-                    assert len(face.face_encoding_512) == 512
+                    effective_embedding = face.get_effective_embedding('face_encoding_512')
+                    assert effective_embedding is not None
+                    assert len(effective_embedding) == 512
             except Exception as e:
                 # A failure anywhere in the IOU-matching/reconciliation
                 # logic above (originally several hand-rolled cases left
@@ -1311,8 +1312,14 @@ class FaceExtractor(object):
         image_q = (
             Q(source_image_file__isnull=False)
             & (
-                Q(face_encoding_512__isnull=True) | Q(face_encoding_512=settings.NON_DETECTED_FACE_ENCODING)
-                | Q(face_encoding_lvface_b__isnull=True)
+                # Filters on the halfvec mirrors, not the float32 fields
+                # directly -- safe since every write goes through
+                # Face.set_embedding() and the one historical gap between
+                # them has been backfilled (see CLAUDE.md's pgvector
+                # investigation), so the two fields' null-ness is
+                # identical.
+                Q(face_encoding_512_hv__isnull=True) | Q(face_encoding_512_hv=settings.NON_DETECTED_FACE_ENCODING)
+                | Q(face_encoding_lvface_b_hv__isnull=True)
             )
             & not_below_det_floor & not_below_size_floor
         )
@@ -1394,12 +1401,13 @@ class FaceExtractor(object):
             # embedding of either kind.
             below_floor = below_collection_floor(img_obj.directory.collection, face.det_score, face.relative_size)
 
+            effective_512 = face.get_effective_embedding('face_encoding_512')
             needs_insight = not below_floor and (
-                face.face_encoding_512 is None or face.face_encoding_512 == settings.NON_DETECTED_FACE_ENCODING
+                effective_512 is None or effective_512 == settings.NON_DETECTED_FACE_ENCODING
             )
             needs_lvface = (
                 lvface_enabled and not below_floor
-                and face.face_encoding_lvface_b is None and face.kps is not None
+                and face.get_effective_embedding('face_encoding_lvface_b') is None and face.kps is not None
             )
 
             if not needs_insight and not needs_lvface:
@@ -1537,7 +1545,8 @@ class FaceExtractor(object):
             # recovered kps for a face that had none before -- the image
             # is already open, so this is a free win rather than waiting
             # for a later run to notice.
-            if not needs_lvface and lvface_enabled and not below_floor and face.face_encoding_lvface_b is None and face.kps is not None:
+            if (not needs_lvface and lvface_enabled and not below_floor
+                    and face.get_effective_embedding('face_encoding_lvface_b') is None and face.kps is not None):
                 needs_lvface = True
 
             lvface_touched = False

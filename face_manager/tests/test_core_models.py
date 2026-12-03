@@ -467,6 +467,39 @@ class FaceSetEmbeddingDualWriteTests(TestCase):
         self.assertIsNotNone(face.face_encoding_lvface_s_hv)
 
 
+class FaceGetEffectiveEmbeddingTests(TestCase):
+    """Face.get_effective_embedding() -- the read-side counterpart to
+    set_embedding(). Every direct read of an embedding field should go
+    through this, so the float32 columns can eventually be dropped
+    without hunting down call sites again."""
+
+    def setUp(self):
+        self.image = make_image()
+
+    def test_prefers_the_halfvec_mirror_when_both_are_set(self):
+        face = make_face(
+            self.image,
+            face_encoding_512=[0.1] * 512,
+            face_encoding_512_hv=[0.2] * 512,
+        )
+        self.assertEqual(face.get_effective_embedding('face_encoding_512'), [0.2] * 512)
+
+    def test_falls_back_to_float32_when_mirror_is_unset(self):
+        face = make_face(self.image, face_encoding_lvface_b=[0.3] * 512)
+        face.face_encoding_lvface_b_hv = None
+        self.assertEqual(face.get_effective_embedding('face_encoding_lvface_b'), [0.3] * 512)
+
+    def test_returns_none_when_neither_is_set(self):
+        face = make_face(self.image)
+        self.assertIsNone(face.get_effective_embedding('face_encoding_lvface_s'))
+
+    def test_round_trips_through_set_embedding(self):
+        face = make_face(self.image)
+        embedding = list(np.arange(512, dtype=np.float32) / 100.0)
+        face.set_embedding('face_encoding_lvface_l', embedding)
+        self.assertEqual(face.get_effective_embedding('face_encoding_lvface_l'), embedding)
+
+
 @tag("slow")
 @override_settings(MEDIA_ROOT="/tmp/face_manager_test_media")
 class PyramidalDetectorTileTranslationTests(TestCase):

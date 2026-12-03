@@ -42,12 +42,21 @@ def eligible_faces_queryset():
     real person (not a blank/ignore sentinel), not yet human-verified,
     and carrying a real embedding -- excludes NULL and the
     NON_DETECTED_FACE_ENCODING sentinel, the same exclusion
-    reencode_missing_faces() uses for "needs a real embedding"."""
+    reencode_missing_faces() uses for "needs a real embedding".
+
+    Filters on face_encoding_512_hv, not the float32 field -- safe
+    because every write goes through Face.set_embedding() (sets both
+    together) and the one historical gap between them has been
+    backfilled (see CLAUDE.md's pgvector investigation), so the two
+    fields' null-ness is identical. This is a step toward eventually
+    dropping the float32 column; the actual embedding VALUE used below
+    still prefers the halfvec mirror with a float32 fallback via
+    Face.get_effective_embedding(), not just the filter."""
     return (
         Face.objects.filter(validated=False)
         .exclude(declared_name__person_name__in=settings.IGNORED_NAMES)
-        .exclude(face_encoding_512__isnull=True)
-        .exclude(face_encoding_512=settings.NON_DETECTED_FACE_ENCODING)
+        .exclude(face_encoding_512_hv__isnull=True)
+        .exclude(face_encoding_512_hv=settings.NON_DETECTED_FACE_ENCODING)
     )
 
 
@@ -82,12 +91,12 @@ def cluster_all_unverified_faces(cos_threshold=DEFAULT_COS_THRESHOLD):
     )
 
     by_person = {}
-    for face_id, person_id, encoding in eligible_faces_queryset().values_list(
-        'id', 'declared_name_id', 'face_encoding_512'
+    for face_id, person_id, encoding_hv, encoding in eligible_faces_queryset().values_list(
+        'id', 'declared_name_id', 'face_encoding_512_hv', 'face_encoding_512'
     ):
         face_ids, encodings = by_person.setdefault(person_id, ([], []))
         face_ids.append(face_id)
-        encodings.append(encoding)
+        encodings.append(encoding_hv if encoding_hv is not None else encoding)
 
     num_people_clustered = 0
     num_faces_grouped = 0

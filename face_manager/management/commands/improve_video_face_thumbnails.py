@@ -223,10 +223,11 @@ class Command(BaseCommand):
 
             for face_id in face_ids:
                 face = faces.get(face_id)
-                if face is None or face.face_encoding_512 is None:
+                effective_embedding = face.get_effective_embedding('face_encoding_512') if face else None
+                if effective_embedding is None:
                     unmatched += 1
                     continue
-                existing = [{'face': face, 'embedding': np.array(face.face_encoding_512)}]
+                existing = [{'face': face, 'embedding': np.array(effective_embedding)}]
                 matches = match_redetect_candidates_to_existing_faces(existing, cand_dicts)
                 if not matches:
                     unmatched += 1

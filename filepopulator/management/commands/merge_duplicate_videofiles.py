@@ -134,7 +134,7 @@ def _load_face_infos(video):
             'id': f.pk,
             'first': f.video_first_timestamp_seconds,
             'last': f.video_last_timestamp_seconds,
-            'embedding': f.face_encoding_512,
+            'embedding': f.get_effective_embedding('face_encoding_512'),
             'validated': f.validated,
             'person_name': f.declared_name.person_name if f.declared_name_id else settings.BLANK_FACE_NAME,
             'has_kps': f.kps is not None,

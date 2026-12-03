@@ -85,10 +85,11 @@ class Command(BaseCommand):
         usable = []
         skipped = 0
         for f in faces:
-            if f.face_encoding_512 is None or f.face_encoding_512 == settings.NON_DETECTED_FACE_ENCODING:
+            effective_embedding = f.get_effective_embedding('face_encoding_512')
+            if effective_embedding is None or effective_embedding == settings.NON_DETECTED_FACE_ENCODING:
                 skipped += 1
                 continue
-            usable.append({'face': f, 'embedding': f.face_encoding_512})
+            usable.append({'face': f, 'embedding': effective_embedding})
         return usable, skipped
 
     def handle(self, *args, **options):

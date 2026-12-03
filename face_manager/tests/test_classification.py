@@ -1379,9 +1379,15 @@ class VerificationClusterGroupTests(TestCase):
 
     def _make_unverified_face(self, person, embedding, **overrides):
         overrides.setdefault('validated', False)
+        # eligible_faces_queryset() now filters/reads via
+        # face_encoding_512_hv (see verification_clustering.py) --
+        # every real write goes through Face.set_embedding(), which sets
+        # both together, so this fixture needs to too, not just the
+        # float32 field.
         return make_face(
             self.img, declared_name=person,
-            face_encoding_512=embedding.tolist(), **overrides,
+            face_encoding_512=embedding.tolist(),
+            face_encoding_512_hv=embedding.tolist(), **overrides,
         )
 
     def test_two_tight_clusters_get_distinct_group_ids_and_singleton_stays_null(self):
@@ -1430,12 +1436,17 @@ class VerificationClusterGroupTests(TestCase):
             self.assertIsNone(Face.objects.get(pk=f.pk).verification_cluster_group)
 
     def test_null_and_sentinel_encodings_are_excluded(self):
+        # set_embedding() (the real production write path) rather than a
+        # bare attribute assignment -- otherwise only the float32 field
+        # would be nulled/sentineled, leaving the halfvec mirror (what
+        # eligible_faces_queryset() actually filters on) still holding
+        # the original real embedding from _make_unverified_face().
         f_null = self._make_unverified_face(self.person, _embedding(0, seed=1))
-        f_null.face_encoding_512 = None
+        f_null.set_embedding('face_encoding_512', None)
         f_null.save()
 
         f_sentinel = self._make_unverified_face(self.person, _embedding(0, seed=2))
-        f_sentinel.face_encoding_512 = list(settings.NON_DETECTED_FACE_ENCODING)
+        f_sentinel.set_embedding('face_encoding_512', settings.NON_DETECTED_FACE_ENCODING)
         f_sentinel.save()
 
         f_real_a = self._make_unverified_face(self.person, _embedding(0, seed=3))
@@ -1721,7 +1732,10 @@ class ReclassifyCandidatesInsightfaceTests(TestCase):
         img = make_image()
         face = make_face(img, declared_name=get_default_blank_person())
         face.poss_ident1 = person
-        face.face_encoding_512 = [0.3] * 512
+        # _reclassify_insightface() now filters on face_encoding_512_hv
+        # (the halfvec mirror) -- set_embedding() is the real production
+        # write path, which sets both together.
+        face.set_embedding('face_encoding_512', [0.3] * 512)
         face.save()
 
         with patch(f'{self.CMD_MODULE}.faceAssigner') as MockAssigner:
