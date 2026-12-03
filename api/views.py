@@ -2390,7 +2390,34 @@ class AutheliaStateView(APIView):
                 status=502,
             )
 
-        return HttpResponse(json.dumps({'authenticated': authenticated}), content_type='application/json')
+        # On success, Authelia's /api/verify echoes the session's identity
+        # back as Remote-* response headers (the same mechanism it uses for
+        # proxy forward-auth) -- Remote-Groups in particular is the single
+        # source of truth for group membership. Surfacing it here lets the
+        # frontend gate its own UI (e.g. a friendly "you don't have access,
+        # log out and switch accounts" screen) without this app ever having
+        # its own separate copy of group membership to keep in sync.
+        username = None
+        name = None
+        email = None
+        groups = []
+        if authenticated:
+            username = resp.headers.get('Remote-User') or None
+            name = resp.headers.get('Remote-Name') or None
+            email = resp.headers.get('Remote-Email') or None
+            raw_groups = resp.headers.get('Remote-Groups') or ''
+            groups = [g.strip() for g in raw_groups.split(',') if g.strip()]
+
+        return HttpResponse(
+            json.dumps({
+                'authenticated': authenticated,
+                'username': username,
+                'name': name,
+                'email': email,
+                'groups': groups,
+            }),
+            content_type='application/json',
+        )
 
 
 ###############################################
