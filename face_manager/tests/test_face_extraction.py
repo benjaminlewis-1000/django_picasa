@@ -414,12 +414,12 @@ class AddNewFacePhotoCollectionGateTests(TestCase):
 
     @override_settings(LVFACE_ENCODING_ENABLED=False)
     def test_lvface_disabled_never_attempts_encoding(self):
-        # settings.LVFACE_ENCODING_ENABLED is False in production
-        # (flipped back off 2026-10-26 once the original "validated
-        # improvement" claim was found to rest on a flawed sample --
-        # see that setting's own comment), but the disabled path must
-        # still work correctly regardless of the current default --
-        # exercised here via an explicit override, not relying on it.
+        # settings.LVFACE_ENCODING_ENABLED is True in production again
+        # as of 2026-12-03 (see that setting's own comment for the full
+        # history -- it arms the LVFace-B veto in classify_unassigned()
+        # for new faces), but the disabled path must still work
+        # correctly regardless of the current default -- exercised here
+        # via an explicit override, not relying on it.
         from filepopulator.models import PhotoCollection
         default = PhotoCollection.objects.get(is_default=True)
         img = self._make_image_in_collection(default, '/photos/gate_test_lvface_disabled/a.jpg')

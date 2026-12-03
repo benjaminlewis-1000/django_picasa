@@ -1374,6 +1374,60 @@ class BackfillVerifiedKpsTests(TestCase):
         # but still saved (kps/det_score AND lvface, per the unverified-faces-are-saved-too design)
         self.assertEqual(bystander_face.face_encoding_lvface_b, [0.4] * 512)
 
+    def test_exclude_person_ids_skips_that_persons_own_face_but_not_the_image(self):
+        # An excluded person's face must never get kps/LVFace from this
+        # run, but a DIFFERENT, non-excluded face sharing the same image
+        # (whose detection is already being paid for) still should --
+        # same "bystander still benefits" reasoning as --person-ids
+        # above, just for the exclude side.
+        excluded_person = make_person("Excluded Sentinel")
+        excluded_face = make_face(
+            self.image, declared_name=excluded_person,
+            box_left=10, box_top=10, box_right=50, box_bottom=50,
+        )
+        other_face = make_face(
+            self.image, declared_name=self.person,
+            box_left=60, box_top=60, box_right=100, box_bottom=100,
+        )
+        fake_dets = [
+            self._FakeDetection([10, 10, 50, 50], 0.9, [[30.0, 30.0]] * 5, [0.6] * 512),
+            self._FakeDetection([60, 60, 100, 100], 0.85, [[80.0, 80.0]] * 5, [0.1] * 512),
+        ]
+        with patch('face_manager.management.commands.backfill_verified_kps.common.open_img_oriented',
+                   return_value=np.zeros((1000, 1000, 3))), \
+             patch('face_manager.management.commands.backfill_verified_kps._build_full_detector') as mock_build, \
+             patch('lvface.embed_from_image_array', return_value=np.full(512, 0.4, dtype=np.float32)):
+            mock_build.return_value.get.return_value = fake_dets
+            call_command(
+                'backfill_verified_kps', f'--exclude-person-ids={excluded_person.id}', '--lvface-sizes=B',
+            )
+
+        excluded_face.refresh_from_db()
+        other_face.refresh_from_db()
+        self.assertIsNone(excluded_face.kps)
+        self.assertIsNone(excluded_face.face_encoding_lvface_b)
+        self.assertIsNotNone(other_face.kps)
+        self.assertIsNotNone(other_face.face_encoding_lvface_b)
+
+    def test_exclude_person_ids_does_not_trigger_an_image_on_its_own(self):
+        # An image whose ONLY unresolved face belongs to an excluded
+        # person must never be selected at all -- the detector should
+        # never even be called for it.
+        excluded_person = make_person("Excluded Sentinel")
+        only_face = make_face(
+            self.image, declared_name=excluded_person,
+            box_left=10, box_top=10, box_right=50, box_bottom=50,
+        )
+
+        with patch('face_manager.management.commands.backfill_verified_kps._build_full_detector') as mock_build:
+            call_command(
+                'backfill_verified_kps', f'--exclude-person-ids={excluded_person.id}', '--lvface-sizes=B',
+            )
+            mock_build.return_value.get.assert_not_called()
+
+        only_face.refresh_from_db()
+        self.assertIsNone(only_face.kps)
+
     def test_per_person_target_skips_images_once_a_person_is_satisfied(self):
         # Give self.person 5 PRE-EXISTING lvface_b faces (simulating an
         # earlier run already having satisfied part of the quota), then
