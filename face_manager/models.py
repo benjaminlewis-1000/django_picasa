@@ -805,6 +805,26 @@ class Face(models.Model):
         setattr(self, field_name, value)
         setattr(self, hv_field, value)
 
+    def get_effective_embedding(self, field_name):
+        """The read-side counterpart to set_embedding() -- prefers the
+        halfvec mirror, falling back to the original float32 field only
+        if the mirror is somehow unset (shouldn't happen going forward
+        now that every write goes through set_embedding(), but a cheap
+        safety net rather than an assumption, same reasoning
+        classify_unassigned() already applied to face_encoding_512/
+        face_encoding_lvface_b before this helper existed -- see
+        CLAUDE.md's pgvector investigation). Returns None if neither is
+        set, a plain list otherwise (pgvector's HalfVectorField already
+        decodes to a plain Python list/float sequence, same shape as
+        the ArrayField it mirrors -- no caller-visible type difference).
+        Every direct read of one of the 4 embedding fields should go
+        through this instead of the bare attribute, so the float32
+        columns can eventually be dropped without hunting down every
+        call site again."""
+        hv_field = self.EMBEDDING_FIELD_HV_MIRRORS[field_name]
+        hv_value = getattr(self, hv_field)
+        return hv_value if hv_value is not None else getattr(self, field_name)
+
 
 def clear_confirmed_ignore_face_encodings():
     """Null face_encoding_512 for every face CONFIRMED (declared_name) to

@@ -27,8 +27,8 @@ from face_manager.assign_faces import faceAssigner
 from face_manager.models import Face, Person
 
 ENCODING_FIELDS = {
-    'insightface': 'face_encoding_512',
-    'lvface_b': 'face_encoding_lvface_b',
+    'insightface': 'face_encoding_512_hv',
+    'lvface_b': 'face_encoding_lvface_b_hv',
 }
 
 
@@ -97,8 +97,8 @@ class Command(BaseCommand):
         sentinel = list(settings.NON_DETECTED_FACE_ENCODING)
         target_faces = list(
             Face.objects.filter(poss_ident1_id__in=person_ids)
-            .exclude(face_encoding_512__isnull=True)
-            .exclude(face_encoding_512=sentinel)
+            .exclude(face_encoding_512_hv__isnull=True)
+            .exclude(face_encoding_512_hv=sentinel)
         )
         self.stdout.write(f"Loading encodings...")
         fa = faceAssigner()

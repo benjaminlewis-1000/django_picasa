@@ -556,7 +556,7 @@ class Command(BaseCommand):
         # reasons rather than needing to be scoped to just the
         # kps-missing case.
         trigger_image_ids = base_trigger_filter_qs.exclude(
-            face_encoding_512=sentinel
+            face_encoding_512_hv=sentinel
         ).exclude(kps_unrecoverable=True).values_list('source_image_file_id', flat=True).distinct()
 
         trigger_images = ImageFile.objects.filter(id__in=trigger_image_ids)
@@ -812,16 +812,17 @@ class Command(BaseCommand):
                                 stats['geometry_rejected'] += 1
                                 continue
 
+                            effective_512 = face.get_effective_embedding('face_encoding_512')
                             has_trusted_encoding = (
-                                face.face_encoding_512 is not None
-                                and list(face.face_encoding_512) != sentinel
+                                effective_512 is not None
+                                and list(effective_512) != sentinel
                             )
 
                             verified = True
                             tier = 'unverified'
                             if has_trusted_encoding:
                                 fresh_emb = _l2norm(det['embedding'])
-                                stored_emb = _l2norm(np.array(face.face_encoding_512, dtype=np.float32))
+                                stored_emb = _l2norm(np.array(effective_512, dtype=np.float32))
                                 sim = float(np.dot(fresh_emb, stored_emb))
                                 if sim >= HIGH_CONFIDENCE_SIM:
                                     tier = 'high_confidence'
