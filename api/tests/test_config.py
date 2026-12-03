@@ -494,6 +494,83 @@ class PhotoCollectionConfigApiTests(ApiTestCase):
         )
         self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
 
+    def test_non_admin_is_rejected(self):
+        # Admin-only (IsAdminUser) -- a regular authenticated user, not
+        # just an anonymous one, must not be able to see or change
+        # collection config/assignment at all.
+        non_admin = User.objects.create_user(username="plain_user", password="pw123456")
+        client = APIClient()
+        client.force_authenticate(user=non_admin)
+        resp = client.get("/api/photo_collection_config/")
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_list_includes_assigned_user_ids(self):
+        collection = self._make_collection()
+        other_user = User.objects.create_user(username="assignee", password="pw123456")
+        collection.users.add(other_user)
+        resp = self.client.get("/api/photo_collection_config/")
+        row = next(r for r in resp.data if r['collection_id'] == collection.id)
+        self.assertEqual(row['user_ids'], [other_user.id])
+
+    def test_list_includes_no_users_as_empty_list(self):
+        collection = self._make_collection()
+        resp = self.client.get("/api/photo_collection_config/")
+        row = next(r for r in resp.data if r['collection_id'] == collection.id)
+        self.assertEqual(row['user_ids'], [])
+
+    def test_users_action_lists_local_accounts(self):
+        other_user = User.objects.create_user(
+            username="assignee", password="pw123456", email="assignee@example.com",
+        )
+        resp = self.client.get("/api/photo_collection_config/users/")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        ids = {row['id'] for row in resp.data}
+        self.assertIn(other_user.id, ids)
+        row = next(r for r in resp.data if r['id'] == other_user.id)
+        self.assertEqual(row['username'], 'assignee')
+        self.assertEqual(row['email'], 'assignee@example.com')
+        self.assertFalse(row['is_staff'])
+
+    def test_set_users_replaces_assignment(self):
+        collection = self._make_collection()
+        user_a = User.objects.create_user(username="user_a", password="pw123456")
+        user_b = User.objects.create_user(username="user_b", password="pw123456")
+        collection.users.add(user_a)
+
+        resp = self.client.post(
+            "/api/photo_collection_config/set_users/",
+            {"collection_id": collection.id, "user_ids": [user_b.id]},
+            format="json",
+        )
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.data['user_ids'], [user_b.id])
+        self.assertEqual(list(collection.users.values_list('id', flat=True)), [user_b.id])
+
+    def test_set_users_rejects_unknown_user_id(self):
+        collection = self._make_collection()
+        resp = self.client.post(
+            "/api/photo_collection_config/set_users/",
+            {"collection_id": collection.id, "user_ids": [999999]},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(collection.users.count(), 0)
+
+    def test_set_users_empty_list_clears_assignment(self):
+        collection = self._make_collection()
+        user_a = User.objects.create_user(username="user_a", password="pw123456")
+        collection.users.add(user_a)
+
+        resp = self.client.post(
+            "/api/photo_collection_config/set_users/",
+            {"collection_id": collection.id, "user_ids": []},
+            format="json",
+        )
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(collection.users.count(), 0)
+
 
 class SlideshowConfigModelTests(ApiTestCase):
     """api/models.py: SlideshowConfig.is_default exclusivity and

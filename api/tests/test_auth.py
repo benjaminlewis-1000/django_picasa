@@ -316,7 +316,7 @@ class AutheliaStateViewTests(ApiTestCase):
         resp.headers = headers or {}
         return resp
 
-    @mock.patch('api.views.requests.get')
+    @mock.patch('common.authelia.requests.get')
     def test_authenticated_response_includes_groups_and_identity(self, mock_get):
         mock_get.return_value = self._mock_verify_response(
             200,
@@ -338,7 +338,7 @@ class AutheliaStateViewTests(ApiTestCase):
         self.assertEqual(data['email'], 'benjamin@example.com')
         self.assertEqual(data['groups'], ['picasa', 'facewire', 'admins'])
 
-    @mock.patch('api.views.requests.get')
+    @mock.patch('common.authelia.requests.get')
     def test_authenticated_but_no_groups_header_returns_empty_list(self, mock_get):
         mock_get.return_value = self._mock_verify_response(
             200, {'Remote-User': 'guest'}
@@ -350,7 +350,7 @@ class AutheliaStateViewTests(ApiTestCase):
         self.assertTrue(data['authenticated'])
         self.assertEqual(data['groups'], [])
 
-    @mock.patch('api.views.requests.get')
+    @mock.patch('common.authelia.requests.get')
     def test_unauthenticated_gets_no_groups_or_identity(self, mock_get):
         # A real unauthenticated /api/verify call wouldn't even carry these
         # headers, but confirm we never surface them regardless.
@@ -365,7 +365,7 @@ class AutheliaStateViewTests(ApiTestCase):
         self.assertEqual(data['groups'], [])
         self.assertIsNone(data['username'])
 
-    @mock.patch('api.views.requests.get')
+    @mock.patch('common.authelia.requests.get')
     def test_authelia_unreachable_returns_502(self, mock_get):
         mock_get.side_effect = requests.RequestException('boom')
 

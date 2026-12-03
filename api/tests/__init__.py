@@ -26,7 +26,7 @@ from rest_framework.test import APIClient
 from api.models import ScheduleRule, SlideshowConfig, resolve_active_slideshow_config
 from api.throttles import AccessKeyMediaThrottle
 from face_manager.models import Face, Person
-from filepopulator.models import GeocodeCache, ImageFile, Directory, VideoFile
+from filepopulator.models import GeocodeCache, ImageFile, Directory, VideoFile, PhotoCollection
 from filepopulator.scripts import create_image_file
 
 # This module intentionally never imports `api.views` (or triggers URL
@@ -36,6 +36,28 @@ from filepopulator.scripts import create_image_file
 # run touches an api/ URL. ApiTestCase.setUpClass creates them, and
 # setUpClass always runs before any test method body (where the first
 # `self.client.get(...)` call actually happens).
+
+
+def _ensure_default_photo_collection():
+    """A fresh test DB gets its one default PhotoCollection from a
+    one-time data migration (filepopulator.0026), not a post_migrate
+    signal -- so it's only ever created once, period. A plain TestCase's
+    rolled-back transaction leaves it alone, but a TransactionTestCase
+    flushes (truncates) every table after each test, which deletes it
+    for good and leaves every LATER TransactionTestCase-based test in
+    the same worker without a default to fall back to (PhotoCollection.
+    resolve_for_path(), used by Directory._get_dir() -- see
+    make_image() below) -- found via a real cross-test-class failure
+    this caused once a second TransactionTestCase-based test started
+    calling make_image(). Called from make_image() itself rather than
+    left to each test's own setUp(), so every caller (existing and
+    future) is covered automatically regardless of run order."""
+    if not PhotoCollection.objects.filter(is_default=True).exists():
+        PhotoCollection.objects.create(
+            name='Test Fixture Default Collection',
+            root_directory=settings.FILEPOPULATOR_VAL_DIRECTORY,
+            is_default=True,
+        )
 
 
 def _tiny_jpeg_bytes(size=(50, 50), color=(0, 0, 0)):
@@ -75,6 +97,7 @@ class FaceFixtureMixin:
         """Create a real ImageFile row (with real thumbnails on disk) from
         one of the repo's filepopulator test fixture images."""
         path = f"{settings.FILEPOPULATOR_VAL_DIRECTORY}/{relative_fixture}"
+        _ensure_default_photo_collection()
         create_image_file(path)
         return ImageFile.objects.get(filename=path)
 
@@ -115,7 +138,17 @@ class ApiTestCase(FaceFixtureMixin, TestCase):
         ensure_sentinel_people()
 
     def setUp(self):
-        self.user = User.objects.create_user(username="tester", password="pw123456")
+        # is_staff=True (admin, per the 2026-12 PhotoCollection per-user
+        # access-control feature) -- every test written before that
+        # feature existed assumed this one shared user sees everything,
+        # the same as the single-trusted-user app this always was before
+        # non-admin accounts existed at all. Tests specifically exercising
+        # the non-admin restriction use their own dedicated, explicitly
+        # non-staff user/client instead (see
+        # api.tests.test_viewsets.CollectionAccessControlTests).
+        self.user = User.objects.create_user(
+            username="tester", password="pw123456", is_staff=True,
+        )
         self.client = APIClient()
         self.client.force_authenticate(user=self.user)
         self.anon_client = APIClient()

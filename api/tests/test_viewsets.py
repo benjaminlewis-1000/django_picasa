@@ -60,6 +60,184 @@ class ImageDirectoryViewSetTests(ApiTestCase):
         self.assertGreaterEqual(matching[0]["num_images"], 1)
 
 
+class CollectionAccessControlTests(ApiTestCase):
+    """Per-user PhotoCollection access control (2026-12) -- a non-admin
+    only sees images/videos/folders/faces in their own assigned
+    collection(s); an admin (is_staff) sees everything regardless.
+    Person visibility is the one carve-out: a non-admin can still
+    assign a face to ANY person (cross-collection identity assignment
+    is allowed on purpose), just not see a purely-cross-collection
+    person in their default sidebar listing."""
+
+    def setUp(self):
+        super().setUp()
+        from filepopulator.models import PhotoCollection
+
+        self.collection_a = PhotoCollection.objects.create(
+            name="Collection A", root_directory="/tmp/collection_a",
+        )
+        self.collection_b = PhotoCollection.objects.create(
+            name="Collection B", root_directory="/tmp/collection_b",
+        )
+
+        self.non_admin = User.objects.create_user(username="restricted", password="pw123456")
+        self.collection_a.users.add(self.non_admin)
+        self.restricted_client = APIClient()
+        self.restricted_client.force_authenticate(user=self.non_admin)
+
+        self.image_a = self.make_image("naming/good/1.JPG")
+        self.image_a.collections.set([self.collection_a])
+        self.image_b = self.make_image("naming/good/2.jpg")
+        self.image_b.collections.set([self.collection_b])
+
+        self.shared_person, _ = Person.objects.get_or_create(person_name="Shared Person")
+        self.face_a = self.make_face(self.image_a, declared_name=self.shared_person)
+        self.face_b = self.make_face(self.image_b, declared_name=self.shared_person)
+
+    def test_non_admin_image_list_excludes_other_collections(self):
+        resp = self.restricted_client.get("/api/images/")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        ids = {r["id"] for r in resp.data["results"]}
+        self.assertIn(self.image_a.id, ids)
+        self.assertNotIn(self.image_b.id, ids)
+
+    def test_admin_image_list_includes_every_collection(self):
+        resp = self.client.get("/api/images/")
+        ids = {r["id"] for r in resp.data["results"]}
+        self.assertIn(self.image_a.id, ids)
+        self.assertIn(self.image_b.id, ids)
+
+    def test_non_admin_with_no_assigned_collection_sees_nothing(self):
+        # Explicit, not the same as unrestricted -- a logged-in non-admin
+        # who hasn't been given any collection yet sees no images at all.
+        lonely = User.objects.create_user(username="lonely", password="pw123456")
+        client = APIClient()
+        client.force_authenticate(user=lonely)
+        resp = client.get("/api/images/")
+        ids = {r["id"] for r in resp.data["results"]}
+        self.assertEqual(ids, set())
+
+    def test_non_admin_face_review_queue_excludes_other_collection(self):
+        resp = self.restricted_client.get(
+            f"/api/paginate_obj_ids/{self.shared_person.id}/face_declared"
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        id_list = json.loads(resp.content)["id_list"]
+        self.assertIn(self.face_a.id, id_list)
+        self.assertNotIn(self.face_b.id, id_list)
+
+    def test_admin_face_review_queue_includes_both_collections(self):
+        resp = self.client.get(
+            f"/api/paginate_obj_ids/{self.shared_person.id}/face_declared"
+        )
+        id_list = json.loads(resp.content)["id_list"]
+        self.assertIn(self.face_a.id, id_list)
+        self.assertIn(self.face_b.id, id_list)
+
+    def test_non_admin_can_fetch_face_array_in_own_collection(self):
+        resp = self.restricted_client.get(f"/api/keyed_image/face_array/?id={self.face_a.id}")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+    def test_non_admin_cannot_fetch_face_array_outside_collection(self):
+        resp = self.restricted_client.get(f"/api/keyed_image/face_array/?id={self.face_b.id}")
+        self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_non_admin_cannot_fetch_slideshow_image_outside_collection(self):
+        resp = self.restricted_client.get(f"/api/keyed_image/slideshow/?id={self.image_b.id}")
+        self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_non_admin_bulk_operation_outside_collection_is_rejected(self):
+        resp = self.restricted_client.patch(
+            "/api/faces/bulk_operation/",
+            {
+                "face_id_list": [self.face_b.id],
+                "operation": "verify_face",
+                "current_person_id": self.shared_person.id,
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_non_admin_bulk_operation_inside_collection_is_accepted(self):
+        resp = self.restricted_client.patch(
+            "/api/faces/bulk_operation/",
+            {
+                "face_id_list": [self.face_a.id],
+                "operation": "verify_face",
+                "current_person_id": self.shared_person.id,
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+
+class CollectionAccessControlSidebarTests(FaceFixtureMixin, TransactionTestCase):
+    """PersonListView's per-person counts are farmed out to worker
+    threads on separate DB connections (see IgnoreReviewFlaggedCountTests
+    above) -- a plain TestCase's rolled-back transaction is invisible to
+    those connections, so this needs TransactionTestCase (real commits),
+    same as that class, just for the sidebar-visibility piece of the
+    collection-access-control feature."""
+
+    def setUp(self):
+        ensure_sentinel_people()
+        from filepopulator.models import PhotoCollection
+
+        # make_image() (below) ensures a default PhotoCollection exists
+        # on its own (see api.tests._ensure_default_photo_collection) --
+        # no need to do it again here.
+        self.collection_a = PhotoCollection.objects.create(
+            name="Sidebar Collection A", root_directory="/tmp/sidebar_collection_a",
+        )
+        self.non_admin = User.objects.create_user(username="sidebar_restricted", password="pw123456")
+        self.collection_a.users.add(self.non_admin)
+        self.restricted_client = APIClient()
+        self.restricted_client.force_authenticate(user=self.non_admin)
+
+        self.admin = User.objects.create_user(
+            username="sidebar_admin", password="pw123456", is_staff=True,
+        )
+        self.admin_client = APIClient()
+        self.admin_client.force_authenticate(user=self.admin)
+
+        self.image_a = self.make_image("naming/good/1.JPG")
+        self.image_a.collections.set([self.collection_a])
+        self.image_b = self.make_image("naming/good/2.jpg")
+        # Deliberately left with no collection -- "the other library" a
+        # non-admin here hasn't been assigned.
+
+        self.shared_person, _ = Person.objects.get_or_create(person_name="Sidebar Shared Person")
+        self.make_face(self.image_a, declared_name=self.shared_person)
+        self.make_face(self.image_b, declared_name=self.shared_person)
+
+    def test_person_with_only_cross_collection_face_excluded_from_default_sidebar(self):
+        other_person, _ = Person.objects.get_or_create(person_name="Only In B")
+        self.make_face(self.image_b, declared_name=other_person)
+
+        resp = self.restricted_client.get("/api/person_list/")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        names = {p["person_name"] for p in json.loads(resp.content)["results"]}
+        self.assertIn(self.shared_person.person_name, names)
+        self.assertNotIn("Only In B", names)
+
+    def test_search_bypasses_default_sidebar_collection_restriction(self):
+        other_person, _ = Person.objects.get_or_create(person_name="Only In B Search")
+        self.make_face(self.image_b, declared_name=other_person)
+
+        resp = self.restricted_client.get("/api/person_list/?search=Only In B Search")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        names = {p["person_name"] for p in json.loads(resp.content)["results"]}
+        self.assertIn("Only In B Search", names)
+
+    def test_admin_sidebar_includes_cross_collection_person_by_default(self):
+        other_person, _ = Person.objects.get_or_create(person_name="Admin Sees Everyone")
+        self.make_face(self.image_b, declared_name=other_person)
+
+        resp = self.admin_client.get("/api/person_list/")
+        names = {p["person_name"] for p in json.loads(resp.content)["results"]}
+        self.assertIn("Admin Sees Everyone", names)
+
+
 class PersonViewSetTests(ApiTestCase):
     def test_rename_person_success(self):
         person = Person.objects.create(person_name="Old Name")

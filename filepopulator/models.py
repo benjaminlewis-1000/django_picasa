@@ -254,6 +254,17 @@ class PhotoCollection(models.Model):
     extra_video_roots = models.JSONField(default=list, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    # Per-user access control (2026-12): which non-admin users can see
+    # this collection's images/videos/folders at all. An admin
+    # (User.is_staff, itself synced from Authelia's admin group -- see
+    # picasa/adapters.py) always sees every collection regardless of
+    # this field; it's only ever consulted for a non-admin user. Unlike
+    # Directory.collection/ImageFile.collections above, this has nothing
+    # to do with where content physically lives -- it's purely who's
+    # allowed to look at it.
+    users = models.ManyToManyField(
+        settings.AUTH_USER_MODEL, blank=True, related_name='accessible_collections',
+    )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -305,6 +316,30 @@ class PhotoCollection(models.Model):
         if best is None:
             best = cls.objects.filter(is_default=True).first()
         return best
+
+
+def visible_collection_ids_for_user(user):
+    """The single source of truth for "which PhotoCollections can this
+    user see" -- every per-user access-control filter in the api app
+    (api.collection_access) is built from this, so the admin/anonymous
+    "no restriction" rule only has to be expressed once.
+
+    Returns None for "no restriction" -- true for any admin (User.
+    is_staff, itself kept in sync with Authelia's own admin group at
+    login time, see picasa/adapters.py -- never a hardcoded username)
+    and for an anonymous/unauthenticated caller (e.g. the slideshow-key
+    path, which has no per-user concept at all and stays fully
+    unrestricted, same as before this feature existed).
+
+    Otherwise returns a real, possibly EMPTY list of this specific
+    user's own PhotoCollection ids -- deliberately not the same as "no
+    restriction": a logged-in non-admin user who hasn't been assigned
+    any collection yet should see nothing, not everything."""
+    if user is None or not getattr(user, 'is_authenticated', False):
+        return None
+    if user.is_staff:
+        return None
+    return list(user.accessible_collections.values_list('id', flat=True))
 
 
 def below_collection_floor(collection, det_score, relative_size):

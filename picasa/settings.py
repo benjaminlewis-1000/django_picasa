@@ -344,6 +344,13 @@ AUTHELIA_JWKS_CACHE_SECONDS = int(
     os.environ.get('AUTHELIA_JWKS_CACHE_SECONDS', '86400')
 )
 
+# Which Authelia/LLDAP group grants Django admin (is_staff) privileges --
+# synced automatically on every web login (picasa/adapters.py's
+# SubdomainRedirectAdapter.post_login(), via common.authelia), never a
+# hardcoded username. The site-access group (site_picasa) isn't checked
+# here at all -- Authelia's own access_control is what gates login itself.
+AUTHELIA_ADMIN_GROUP = os.environ.get('AUTHELIA_ADMIN_GROUP', 'admins')
+
 # Where to send users after a successful login
 LOGIN_REDIRECT_URL = f"https://{os.environ['API_DOMAIN']}/"
 

@@ -5,6 +5,8 @@ someone flips CORS_ALLOW_ALL_ORIGINS to True while debugging and forgets
 to revert). Not an installed app -- run with:
     manage.py test picasa.tests
 """
+import unittest.mock
+
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
 from django.test import RequestFactory, TestCase
@@ -130,6 +132,74 @@ class SubdomainRedirectAdapterTests(TestCase):
         # DefaultAccountAdapter's own default redirect logic.
         result = self.adapter.get_login_redirect_url(request)
         self.assertIsNotNone(result)
+
+    def _request_with_message_storage(self, *args, **kwargs):
+        # The real DefaultAccountAdapter.post_login() we delegate to adds
+        # a flash message, which needs message-storage support on the
+        # request -- a bare RequestFactory request doesn't carry
+        # MessageMiddleware the way a real request through the stack
+        # would, so wire it up by hand the same way Django's own test
+        # helpers do.
+        from django.contrib.messages.storage.fallback import FallbackStorage
+        from django.contrib.sessions.backends.db import SessionStore
+        request = self._authenticated_request(*args, **kwargs)
+        request.session = SessionStore()
+        request._messages = FallbackStorage(request)
+        return request
+
+    def _mock_identity(self, groups):
+        return {
+            'authenticated': True, 'username': None, 'name': None,
+            'email': None, 'groups': groups,
+        }
+
+    def test_post_login_grants_staff_for_admin_group_member(self):
+        request = self._request_with_message_storage("/accounts/oidc/authelia/login/callback/")
+        self.user.is_staff = False
+        self.user.save()
+        with unittest.mock.patch(
+            'picasa.adapters.fetch_authelia_identity',
+            return_value=self._mock_identity(['site_picasa', 'admins']),
+        ):
+            self.adapter.post_login(
+                request, self.user, email_verification=None,
+                signal_kwargs=None, email=None, signup=False, redirect_url=None,
+            )
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.is_staff)
+
+    def test_post_login_revokes_staff_when_no_longer_in_admin_group(self):
+        # No a priori knowledge of who's an admin -- this must actively
+        # revoke a stale is_staff flag just as readily as it grants one.
+        request = self._request_with_message_storage("/accounts/oidc/authelia/login/callback/")
+        self.user.is_staff = True
+        self.user.save()
+        with unittest.mock.patch(
+            'picasa.adapters.fetch_authelia_identity',
+            return_value=self._mock_identity(['site_picasa']),
+        ):
+            self.adapter.post_login(
+                request, self.user, email_verification=None,
+                signal_kwargs=None, email=None, signup=False, redirect_url=None,
+            )
+        self.user.refresh_from_db()
+        self.assertFalse(self.user.is_staff)
+
+    def test_post_login_leaves_is_staff_unchanged_if_authelia_unreachable(self):
+        from common.authelia import AutheliaUnreachable
+        request = self._request_with_message_storage("/accounts/oidc/authelia/login/callback/")
+        self.user.is_staff = True
+        self.user.save()
+        with unittest.mock.patch(
+            'picasa.adapters.fetch_authelia_identity',
+            side_effect=AutheliaUnreachable('boom'),
+        ):
+            self.adapter.post_login(
+                request, self.user, email_verification=None,
+                signal_kwargs=None, email=None, signup=False, redirect_url=None,
+            )
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.is_staff)
 
 
 class SettingsSanityTests(TestCase):
