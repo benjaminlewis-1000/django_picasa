@@ -276,6 +276,14 @@ class Command(BaseCommand):
                                   "requirement) -- lets a run be redirected at specific "
                                   "under-represented people/negative-pool sentinels instead of "
                                   "working through the full trigger population in random order.")
+        parser.add_argument('--exclude-person-ids', type=str, default=None,
+                             help="Comma-separated Person ids. A face DECLARED to one of these "
+                                  "people is never treated as unresolved (never triggers an "
+                                  "image on its own, never gets backfilled even if the image is "
+                                  "selected for some other face) -- lets a run skip a huge, "
+                                  "deliberately low-priority bucket like '.ignore' without "
+                                  "waiting on it, while still covering every other face "
+                                  "(including Unassigned/other sentinels) on the same image.")
         parser.add_argument('--per-person-target', type=int, default=None,
                              help="With --person-ids: once a (non-.ignore/.realignore) targeted "
                                   "person already has this many faces with face_encoding_lvface_b "
@@ -466,6 +474,9 @@ class Command(BaseCommand):
         person_ids = None
         if options['person_ids']:
             person_ids = [int(s.strip()) for s in options['person_ids'].split(',') if s.strip()]
+        exclude_person_ids = None
+        if options['exclude_person_ids']:
+            exclude_person_ids = [int(s.strip()) for s in options['exclude_person_ids'].split(',') if s.strip()]
         per_person_target = options['per_person_target']
         max_new_faces = options['max_new_faces']
         max_faces_per_image = options['max_faces_per_image']
@@ -503,6 +514,17 @@ class Command(BaseCommand):
             field = f'face_encoding_lvface_{size.lower()}'
             trigger_q |= Q(**{f'{field}__isnull': True})
         base_trigger_filter_qs = Face.objects.filter(source_image_file__isnull=False).filter(trigger_q)
+        if exclude_person_ids is not None:
+            # Same queryset, same row -- not the cross-relation exclude()
+            # trap the comment above warns about (that only bites when
+            # filtering/excluding through a REVERSE relation from a
+            # different model, e.g. ImageFile.objects.filter(face__X)
+            # .exclude(face__Y), where X and Y can each match a
+            # DIFFERENT face on the same image). Excluding directly on
+            # this Face queryset's own declared_name_id only ever drops
+            # THIS face's own row from triggering -- an image still
+            # triggers normally on any other qualifying face it has.
+            base_trigger_filter_qs = base_trigger_filter_qs.exclude(declared_name_id__in=exclude_person_ids)
         if person_ids is not None:
             # Same "query at the Face level, not via a cross-relation
             # exclude()" discipline as above -- this is an additional
@@ -594,10 +616,12 @@ class Command(BaseCommand):
             # let alone the full embedding arrays the old `image_faces`
             # list pulled for every face on a mixed image regardless of
             # whether it still needed anything.
-            unresolved_faces = list(
-                Face.objects.filter(source_image_file=img_obj)
-                .filter(_unresolved_faces_q(lvface_sizes, sentinel))
+            unresolved_faces_qs = Face.objects.filter(source_image_file=img_obj).filter(
+                _unresolved_faces_q(lvface_sizes, sentinel)
             )
+            if exclude_person_ids is not None:
+                unresolved_faces_qs = unresolved_faces_qs.exclude(declared_name_id__in=exclude_person_ids)
+            unresolved_faces = list(unresolved_faces_qs)
             if not unresolved_faces:
                 total_face_count = Face.objects.filter(source_image_file=img_obj).count()
                 stats['already_done'] += total_face_count
