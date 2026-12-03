@@ -18,6 +18,7 @@ from unittest import mock
 
 import cv2
 import numpy as np
+import requests
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.base import ContentFile
@@ -300,5 +301,78 @@ class CsrfCookieViewTests(ApiTestCase):
         resp = self.client.get('/api/csrf/')
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertIn('csrftoken', resp.cookies)
+
+
+class AutheliaStateViewTests(ApiTestCase):
+    """GET /api/authelia_state/ cross-checks Authelia's own session via
+    /api/verify and surfaces the Remote-* identity headers it returns on
+    success -- Remote-Groups in particular, so the frontend can gate its
+    own UI off Authelia's group membership without this app keeping a
+    separate copy of it."""
+
+    def _mock_verify_response(self, status_code=200, headers=None):
+        resp = mock.Mock()
+        resp.status_code = status_code
+        resp.headers = headers or {}
+        return resp
+
+    @mock.patch('api.views.requests.get')
+    def test_authenticated_response_includes_groups_and_identity(self, mock_get):
+        mock_get.return_value = self._mock_verify_response(
+            200,
+            {
+                'Remote-User': 'benjamin',
+                'Remote-Name': 'Benjamin',
+                'Remote-Email': 'benjamin@example.com',
+                'Remote-Groups': 'picasa,facewire,admins',
+            },
+        )
+
+        resp = self.anon_client.get('/api/authelia_state/')
+
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        data = json.loads(resp.content)
+        self.assertTrue(data['authenticated'])
+        self.assertEqual(data['username'], 'benjamin')
+        self.assertEqual(data['name'], 'Benjamin')
+        self.assertEqual(data['email'], 'benjamin@example.com')
+        self.assertEqual(data['groups'], ['picasa', 'facewire', 'admins'])
+
+    @mock.patch('api.views.requests.get')
+    def test_authenticated_but_no_groups_header_returns_empty_list(self, mock_get):
+        mock_get.return_value = self._mock_verify_response(
+            200, {'Remote-User': 'guest'}
+        )
+
+        resp = self.anon_client.get('/api/authelia_state/')
+
+        data = json.loads(resp.content)
+        self.assertTrue(data['authenticated'])
+        self.assertEqual(data['groups'], [])
+
+    @mock.patch('api.views.requests.get')
+    def test_unauthenticated_gets_no_groups_or_identity(self, mock_get):
+        # A real unauthenticated /api/verify call wouldn't even carry these
+        # headers, but confirm we never surface them regardless.
+        mock_get.return_value = self._mock_verify_response(
+            401, {'Remote-Groups': 'should-not-leak'}
+        )
+
+        resp = self.anon_client.get('/api/authelia_state/')
+
+        data = json.loads(resp.content)
+        self.assertFalse(data['authenticated'])
+        self.assertEqual(data['groups'], [])
+        self.assertIsNone(data['username'])
+
+    @mock.patch('api.views.requests.get')
+    def test_authelia_unreachable_returns_502(self, mock_get):
+        mock_get.side_effect = requests.RequestException('boom')
+
+        resp = self.anon_client.get('/api/authelia_state/')
+
+        self.assertEqual(resp.status_code, 502)
+        data = json.loads(resp.content)
+        self.assertIsNone(data['authenticated'])
 
 
