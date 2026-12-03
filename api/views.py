@@ -18,14 +18,21 @@ from django.views.decorators.csrf import ensure_csrf_cookie
 from django_filters.rest_framework import DjangoFilterBackend
 from face_manager.models import Person, Face
 from face_manager.live_counts import compute_live_face_counts
-from filepopulator.models import ImageFile, Directory, VideoFile, PhotoCollection, below_collection_floor_q
+from filepopulator.models import (
+    ImageFile, Directory, VideoFile, PhotoCollection, below_collection_floor_q,
+    visible_collection_ids_for_user,
+)
+from api.collection_access import (
+    face_visibility_q, filter_images_by_user_access, filter_videos_by_user_access,
+    filter_directories_by_user_access, filter_faces_by_user_access, filter_people_by_user_access,
+)
 from io import BytesIO
 from PIL import Image, ExifTags, ImageDraw
 from queue import Queue
 from rest_framework import viewsets, filters
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import action
-from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.permissions import IsAuthenticated, AllowAny, IsAdminUser
 from rest_framework.response import Response
 from rest_framework.reverse import reverse, reverse_lazy
 from rest_framework.views import APIView
@@ -37,6 +44,7 @@ from api.models import FrontendSetting, ScheduleRule, SlideshowConfig, resolve_a
 from queue import Queue
 import base64
 import common
+from common.authelia import fetch_authelia_identity, AutheliaUnreachable
 import cv2
 import subprocess
 from datetime import datetime, timedelta
@@ -275,9 +283,14 @@ class ImageViewSet(FiltersMixin, viewsets.ModelViewSet):
     permission_classes = (IsAuthenticated,)
 
     queryset = ImageFile.objects.all()
-    # def get_queryset(self):
-    #     return ImageFile.objects.all()
-        
+
+    def get_queryset(self):
+        # Scoped to the current user's own assigned collections unless
+        # they're an admin -- see api.collection_access/filepopulator.
+        # models.visible_collection_ids_for_user for the "no restriction"
+        # rule (admin or anonymous).
+        return filter_images_by_user_access(ImageFile.objects.all(), self.request.user)
+
     serializer_class = api_ser.ImageFileSerializer
 
     filter_backends = (filters.OrderingFilter,)
@@ -299,6 +312,14 @@ class VideoViewSet(FiltersMixin, viewsets.ModelViewSet):
     permission_classes = (HasSlideshowKeyOrAuthenticated,)
 
     queryset = VideoFile.objects.all()
+
+    def get_queryset(self):
+        # visible_collection_ids_for_user() returns None (no restriction)
+        # for an anonymous caller, so a slideshow-key request -- which
+        # has no session/user at all -- is naturally left unrestricted
+        # here, same as before this feature existed.
+        return filter_videos_by_user_access(VideoFile.objects.all(), self.request.user)
+
     serializer_class = api_ser.VideoFileSerializer
 
     filter_backends = (filters.OrderingFilter,)
@@ -317,6 +338,10 @@ class DirectoryViewSet(FiltersMixin, viewsets.ModelViewSet):
     permission_classes = (IsAuthenticated,)
 
     queryset = Directory.objects.all()
+
+    def get_queryset(self):
+        return filter_directories_by_user_access(Directory.objects.all(), self.request.user)
+
     serializer_class = api_ser.DirectorySerializer
     filter_backends = (filters.OrderingFilter,)
 
@@ -448,7 +473,20 @@ class PersonListView(APIView):
             js = {'count': len(results), 'next': None, 'previous': None, 'results': results}
             return HttpResponse(json.dumps(js), content_type='application/json')
 
-        all_people = list(Person.objects.all())
+        # Default (no ?search=) sidebar view: a non-admin only sees
+        # people with a declared face somewhere in a collection they can
+        # see -- a real cross-collection person (someone who only shows
+        # up in a library this user hasn't been given) isn't hidden
+        # outright, just not offered by default; passing ?search=<text>
+        # bypasses this and searches everyone, so a non-admin can still
+        # explicitly find and assign a face to them (cross-collection
+        # identity assignment is allowed on purpose, see
+        # api.collection_access.filter_people_by_user_access).
+        search_term = params.get('search', '').strip() or None
+        people_qs = filter_people_by_user_access(Person.objects.all(), request.user, search=search_term)
+        if search_term:
+            people_qs = people_qs.filter(person_name__icontains=search_term)
+        all_people = list(people_qs)
         num_people = len(all_people)
         domain_name = 'https://' + os.environ['API_DOMAIN'] + '/api/people'
 
@@ -494,7 +532,7 @@ class PersonListView(APIView):
                 # population to do their jobs.
                 blanks_qs = Face.objects.filter(
                     declared_name__person_name=settings.BLANK_FACE_NAME,
-                ).exclude(below_collection_floor_q())
+                ).filter(face_visibility_q(request.user)).exclude(below_collection_floor_q())
                 num_blanks = blanks_qs.count()
                 p_dict['num_possibilities'] = num_blanks
                 p_dict['num_unverified_faces'] = num_blanks
@@ -608,7 +646,7 @@ class PersonListView(APIView):
                 p_dict['num_review_flagged_no_proposal'] = Face.objects.filter(
                     mobile_review_hidden=True, poss_ident1__isnull=True,
                     declared_name__person_name=settings.BLANK_FACE_NAME,
-                ).exclude(below_collection_floor_q()).count()
+                ).filter(face_visibility_q(request.user)).exclude(below_collection_floor_q()).count()
             else:
                 p_dict['num_review_flagged'] = 0
                 p_dict['num_review_flagged_video'] = 0
@@ -627,7 +665,7 @@ class FolderListView(APIView):
     def get(self, request, *args, **kwargs):
         params = self.request.query_params
 
-        all_folders = Directory.objects.all()
+        all_folders = filter_directories_by_user_access(Directory.objects.all(), request.user)
         f_queue = Queue()
 
         for f in all_folders:
@@ -764,7 +802,7 @@ class PersonParamView(APIView):
 
             if field == 'face_declared':
 
-                default_query = Q(declared_name=person_obj)
+                default_query = Q(declared_name=person_obj) & face_visibility_q(request.user)
                 # Keep this in sync with PersonListView's own BLANK_FACE_NAME
                 # count override above - same reasoning (2026-11-12, replacing
                 # the original 2026-10-21/2026-11-10 poss_ident1-based split):
@@ -858,7 +896,7 @@ class PersonParamView(APIView):
                 ignore_review_query = Q(
                     poss_ident2=person_obj, mobile_review_hidden=True,
                     poss_ident1__person_name=settings.SOFT_IGNORE_NAME,
-                )
+                ) & face_visibility_q(request.user)
                 if media_filter == 'image':
                     ignore_review_query &= Q(source_video_file__isnull=True)
                 elif media_filter == 'video':
@@ -905,7 +943,7 @@ class PersonParamView(APIView):
                     poss_query = Q(
                         mobile_review_hidden=True, poss_ident1__isnull=True,
                         declared_name__person_name=settings.BLANK_FACE_NAME,
-                    )
+                    ) & face_visibility_q(request.user)
                     faces = list(
                         Face.objects.filter(poss_query)
                         .exclude(below_collection_floor_q())
@@ -916,7 +954,7 @@ class PersonParamView(APIView):
                             Face.objects.filter(poss_query).exclude(below_collection_floor_q()).count()
                         )
                 else:
-                    poss_query = Q(poss_ident1=person_obj)
+                    poss_query = Q(poss_ident1=person_obj) & face_visibility_q(request.user)
                     # mobile_review_hidden is a general-purpose "hide from the
                     # mobile app's own queues" flag - set not just by the
                     # .ignore-review flow this `flagged` param models, but also
@@ -983,7 +1021,9 @@ class PersonParamView(APIView):
             # Newest first - this id_list is what the frontend's Folders tab
             # walks straight through for both tile order and modal prev/next
             # paging, so ordering has to happen here rather than client-side.
-            image_set = ImageFile.objects.filter(directory=dir_obj).order_by('-dateTaken').values_list('id', flat=True)
+            image_set = filter_images_by_user_access(
+                ImageFile.objects.filter(directory=dir_obj), request.user
+            ).order_by('-dateTaken').values_list('id', flat=True)
             id_list = list(image_set[start:end])
 
         # A full page came back -> assume there's more rather than running
@@ -1008,6 +1048,15 @@ class FaceViewSet(viewsets.ModelViewSet):
 
     queryset = Face.objects.all()
     serializer_class = api_ser.FaceSerializer
+
+    def get_queryset(self):
+        # Scopes list/retrieve/update/destroy -- a non-admin's
+        # get_object() lookup for a face outside their own collections
+        # 404s rather than succeeding, since it's filtered out of the
+        # base queryset entirely. bulk_operation() below is a separate,
+        # hand-rolled action that doesn't go through get_queryset() at
+        # all and needs its own equivalent check.
+        return filter_faces_by_user_access(Face.objects.all(), self.request.user)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1369,13 +1418,34 @@ class FaceViewSet(viewsets.ModelViewSet):
             return render_404(request, message)
 
         current_person_id = payload['current_person_id']
-        
+
         if not Person.objects.filter(id=current_person_id).exists():
             message = f"The 'current_person_id' value does not currently correspond to the ID of a person in the database."
             response = render(request, '404.html', context = {'error': message})
             response.status_code = 400
             return response
-        
+
+        # This action doesn't go through get_queryset() (it reaches the
+        # target Face rows itself, inside the background worker) -- a
+        # non-admin acting on a face outside their own collections has
+        # to be caught explicitly here instead. The face itself must be
+        # in-collection; current_person_id (who it's being assigned to)
+        # is deliberately unrestricted either way -- cross-collection
+        # identity assignment is allowed on purpose.
+        visible_ids = visible_collection_ids_for_user(request.user)
+        if visible_ids is not None:
+            allowed_count = Face.objects.filter(
+                id__in=payload['face_id_list']
+            ).filter(face_visibility_q(request.user)).count()
+            if allowed_count != len(set(payload['face_id_list'])):
+                message = (
+                    "One or more of the requested faces is not in a "
+                    "collection you have access to."
+                )
+                response = render(request, '404.html', context={'error': message})
+                response.status_code = 403
+                return response
+
         _ensure_background_worker_started()
         background_queue.put(payload)
 
@@ -1662,9 +1732,32 @@ class KeyedImageView(APIView):
                 obj = ImageFile
             # print(obj)
             try:
-                return obj.objects.get(id=id_key)
+                instance = obj.objects.get(id=id_key)
             except:
                 return None# err_404(f"Invalid object id of type {image_type}")
+
+            # Per-user collection access control -- only meaningful for a
+            # real authenticated-session request (an access-key/slideshow-
+            # sig request has no user at all and stays unrestricted, same
+            # as before this existed). 'person' is deliberately not
+            # checked here -- Person/Face identity is never partitioned
+            # by collection (see PhotoCollection's own docstring); only
+            # which image/video/face content a non-admin can directly
+            # fetch is restricted. Returning None here (rather than a
+            # distinct error) deliberately reuses the exact same "bad id"
+            # path the outer try/except below already 404s on.
+            if request.user.is_authenticated and obj_type in ('face', 'image'):
+                visible_ids = visible_collection_ids_for_user(request.user)
+                if visible_ids is not None:
+                    if obj_type == 'image':
+                        if not instance.collections.filter(id__in=visible_ids).exists():
+                            return None
+                    elif obj_type == 'face':
+                        if not Face.objects.filter(pk=instance.pk).filter(
+                            face_visibility_q(request.user)
+                        ).exists():
+                            return None
+            return instance
 
         try:
             if image_type == 'face_highlight':
@@ -2026,6 +2119,15 @@ class filteredImagesView(APIView):
                 else:
                     video_obj = VideoFile.objects.filter(video_query).exclude(face__declared_name__person_name='Charlotte Lewis').distinct().order_by('dateTaken').values_list('id', 'dateTaken')
 
+        # Per-user collection access control -- a no-op for the slideshow-
+        # key/sig path (no user at all, so visible_collection_ids_for_user
+        # returns None, same as an admin) and for an admin session; a
+        # non-admin SESSION user (this view is also HasSlideshowKeyOrAuth-
+        # enticated-reachable from the web frontend, not just the kiosk)
+        # only ever sees their own assigned collections here too.
+        obj = filter_images_by_user_access(obj, request.user)
+        video_obj = filter_videos_by_user_access(video_obj, request.user)
+
         # include_images/include_videos: dropping a whole kind up front
         # (rather than after full_data fetch) keeps the excluded kind from
         # ever touching ordering, pagination, or total_count.
@@ -2305,6 +2407,11 @@ class KeyedVideoView(APIView):
         except VideoFile.DoesNotExist:
             return render_404(request, 'No video with that id.')
 
+        if request.user.is_authenticated:
+            visible_ids = visible_collection_ids_for_user(request.user)
+            if visible_ids is not None and not video.collections.filter(id__in=visible_ids).exists():
+                return render_404(request, 'No video with that id.')
+
         if video.transcoded_path:
             file_path = os.path.join(settings.VIDEO_TRANSCODE_ROOT, video.transcoded_path)
             content_type = 'video/mp4'
@@ -2372,52 +2479,15 @@ class AutheliaStateView(APIView):
 
     def get(self, request, *args, **kwargs):
         try:
-            resp = requests.get(
-                'https://auth.exploretheworld.tech/api/verify',
-                cookies=request.COOKIES,
-                headers={
-                    'X-Forwarded-Host': 'facewire.exploretheworld.tech',
-                    'X-Forwarded-Uri': '/',
-                    'X-Forwarded-Proto': 'https',
-                },
-                timeout=5,
-            )
-            authenticated = resp.status_code == 200
-        except requests.RequestException as e:
+            identity = fetch_authelia_identity(request.COOKIES)
+        except AutheliaUnreachable as e:
             return HttpResponse(
                 json.dumps({'authenticated': None, 'error': str(e)}),
                 content_type='application/json',
                 status=502,
             )
 
-        # On success, Authelia's /api/verify echoes the session's identity
-        # back as Remote-* response headers (the same mechanism it uses for
-        # proxy forward-auth) -- Remote-Groups in particular is the single
-        # source of truth for group membership. Surfacing it here lets the
-        # frontend gate its own UI (e.g. a friendly "you don't have access,
-        # log out and switch accounts" screen) without this app ever having
-        # its own separate copy of group membership to keep in sync.
-        username = None
-        name = None
-        email = None
-        groups = []
-        if authenticated:
-            username = resp.headers.get('Remote-User') or None
-            name = resp.headers.get('Remote-Name') or None
-            email = resp.headers.get('Remote-Email') or None
-            raw_groups = resp.headers.get('Remote-Groups') or ''
-            groups = [g.strip() for g in raw_groups.split(',') if g.strip()]
-
-        return HttpResponse(
-            json.dumps({
-                'authenticated': authenticated,
-                'username': username,
-                'name': name,
-                'email': email,
-                'groups': groups,
-            }),
-            content_type='application/json',
-        )
+        return HttpResponse(json.dumps(identity), content_type='application/json')
 
 
 ###############################################
@@ -2857,19 +2927,26 @@ class PhotoCollectionConfigViewSet(viewsets.ViewSet):
     """Backend for a frontend settings page letting a human tune a
     PhotoCollection's detection floors -- see filepopulator.models.
     PhotoCollection's own docstring for what min_face_det_score/
-    min_face_relative_size gate. Deliberately narrow (list + one
-    write action), same reasoning as PersonViewSet above: name/
+    min_face_relative_size gate. Deliberately narrow (list + a couple
+    write actions), same reasoning as PersonViewSet above: name/
     root_directory/is_default are read-only here (and in the Django
     admin page for this model) since changing them doesn't re-scope
     already-ingested images. Setting either floor triggers
     PhotoCollection.save()'s own apply_collection_floor_change()
-    dispatch automatically -- no special handling needed here."""
+    dispatch automatically -- no special handling needed here.
 
-    permission_classes = (IsAuthenticated,)
+    Admin-only (IsAdminUser, i.e. User.is_staff -- itself synced from
+    Authelia's own admin group at login time, see picasa/adapters.py):
+    this is where an admin sees every collection regardless of their
+    own access and assigns non-admin users to one or more of them
+    (PhotoCollection.users), the actual access-control data every
+    other view's per-user filtering (api.collection_access) reads."""
+
+    permission_classes = (IsAdminUser,)
     serializer_class = api_ser.PhotoCollectionFloorStatusSerializer
 
     def list(self, request):
-        collections = PhotoCollection.objects.all().order_by('name')
+        collections = PhotoCollection.objects.all().order_by('name').prefetch_related('users')
         data = [
             {
                 'collection_id': c.id,
@@ -2878,11 +2955,60 @@ class PhotoCollectionConfigViewSet(viewsets.ViewSet):
                 'is_default': c.is_default,
                 'min_face_det_score': c.min_face_det_score,
                 'min_face_relative_size': c.min_face_relative_size,
+                'user_ids': [u.id for u in c.users.all()],
             }
             for c in collections
         ]
         serializer = api_ser.PhotoCollectionFloorStatusSerializer(data, many=True)
         return Response(serializer.data)
+
+    @action(detail=False, methods=['get'])
+    def users(self, request):
+        # Accessible as <root>/api/photo_collection_config/users/ --
+        # every local Django account, for the admin UI's own picker
+        # (not scoped to is_staff: a NON-admin is exactly who a
+        # collection gets assigned to; an admin already sees everything
+        # regardless, so including admins here too is harmless, just
+        # not the normal use case).
+        people = User.objects.all().order_by('username').values(
+            'id', 'username', 'email', 'is_staff',
+        )
+        return Response(list(people))
+
+    @action(detail=False, methods=['post'])
+    def set_users(self, request):
+        # Accessible as <root>/api/photo_collection_config/set_users/
+        # Accept: POST, body: {"collection_id": N, "user_ids": [1, 2]}.
+        # A full replace of this collection's user assignment (not an
+        # add/remove delta) -- matches set_floors' own "pass the whole
+        # new value" shape, and keeps the frontend's own state (a
+        # checkbox list) the obvious source of truth to just POST back
+        # wholesale rather than diffing against the server first.
+        payload = request.data
+        if 'collection_id' not in payload:
+            return render_404(request, 'Body must include "collection_id".')
+        if 'user_ids' not in payload:
+            return render_404(request, 'Body must include "user_ids".')
+        if not isinstance(payload['user_ids'], list):
+            return render_404(request, '"user_ids" must be a list.')
+
+        try:
+            collection = PhotoCollection.objects.get(id=payload['collection_id'])
+        except PhotoCollection.DoesNotExist:
+            return render_404(request, f'No PhotoCollection with id {payload["collection_id"]}.')
+
+        users_qs = User.objects.filter(id__in=payload['user_ids'])
+        found_ids = set(users_qs.values_list('id', flat=True))
+        unknown_ids = set(payload['user_ids']) - found_ids
+        if unknown_ids:
+            return render_404(request, f'Unknown user id(s): {sorted(unknown_ids)}.')
+
+        collection.users.set(users_qs)
+
+        return Response({
+            'collection_id': collection.id,
+            'user_ids': sorted(collection.users.values_list('id', flat=True)),
+        })
 
     @action(detail=False, methods=['post'])
     def set_floors(self, request):

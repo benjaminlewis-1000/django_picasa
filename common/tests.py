@@ -6,6 +6,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 import psycopg2
+import requests
 from django.conf import settings
 from django.db import connection
 from django.test import TestCase
@@ -13,6 +14,7 @@ from django.utils import timezone
 from PIL import Image
 
 from common.advisory_lock import advisory_lock
+from common.authelia import fetch_authelia_identity, AutheliaUnreachable
 from common.open_img_oriented import (
     open_img_oriented, apply_exif_orientation, apply_additional_rotation,
     circular_distance, rotation_direction_to_degrees,
@@ -692,3 +694,50 @@ class CheckSchemaFreshnessTaskTests(TestCase):
             except WorkerShutdown:
                 pass
         self.assertTrue(ApplicationError.objects.exists())
+
+
+class FetchAutheliaIdentityTests(TestCase):
+    """Pure-function tests for the shared Authelia /api/verify helper --
+    api/tests/test_auth.py::AutheliaStateViewTests covers the view-level
+    plumbing on top of this."""
+
+    def _mock_response(self, status_code=200, headers=None):
+        from unittest.mock import Mock
+        resp = Mock()
+        resp.status_code = status_code
+        resp.headers = headers or {}
+        return resp
+
+    @patch('common.authelia.requests.get')
+    def test_success_parses_identity_and_groups(self, mock_get):
+        mock_get.return_value = self._mock_response(200, {
+            'Remote-User': 'benjamin',
+            'Remote-Name': 'Benjamin',
+            'Remote-Email': 'benjamin@example.com',
+            'Remote-Groups': 'admins, site_picasa',
+        })
+
+        result = fetch_authelia_identity({'authelia_session': 'abc'})
+
+        self.assertTrue(result['authenticated'])
+        self.assertEqual(result['username'], 'benjamin')
+        self.assertEqual(result['groups'], ['admins', 'site_picasa'])
+
+    @patch('common.authelia.requests.get')
+    def test_non_200_never_leaks_headers(self, mock_get):
+        mock_get.return_value = self._mock_response(401, {
+            'Remote-Groups': 'should-not-leak',
+        })
+
+        result = fetch_authelia_identity({})
+
+        self.assertFalse(result['authenticated'])
+        self.assertEqual(result['groups'], [])
+        self.assertIsNone(result['username'])
+
+    @patch('common.authelia.requests.get')
+    def test_network_failure_raises_autheliaunreachable(self, mock_get):
+        mock_get.side_effect = requests.RequestException('boom')
+
+        with self.assertRaises(AutheliaUnreachable):
+            fetch_authelia_identity({})

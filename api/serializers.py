@@ -589,3 +589,8 @@ class PhotoCollectionFloorStatusSerializer(serializers.Serializer):
     is_default = serializers.BooleanField()
     min_face_det_score = serializers.FloatField(allow_null=True)
     min_face_relative_size = serializers.FloatField(allow_null=True)
+    # Per-user access control (2026-12) -- which non-admin users can see
+    # this collection at all (PhotoCollection.users). Read-only here too;
+    # written via PhotoCollectionConfigViewSet's own set_users action,
+    # admin-only.
+    user_ids = serializers.ListField(child=serializers.IntegerField())

@@ -217,7 +217,7 @@ class IgnoreReviewFlaggedUnverifiedCountTests(FaceFixtureMixin, TransactionTestC
     # TestCase's rolled-back transaction.
     def setUp(self):
         ensure_sentinel_people()
-        self.user = User.objects.create_user(username="tester_flagged_unverified_count", password="pw123456")
+        self.user = User.objects.create_user(username="tester_flagged_unverified_count", password="pw123456", is_staff=True)
         self.client = APIClient()
         self.client.force_authenticate(user=self.user)
 
@@ -254,7 +254,7 @@ class IgnoreReviewFlaggedCountTests(FaceFixtureMixin, TransactionTestCase):
     # non-threaded PersonParamView query the same fixture shape feeds.
     def setUp(self):
         ensure_sentinel_people()
-        self.user = User.objects.create_user(username="tester_flagged_count", password="pw123456")
+        self.user = User.objects.create_user(username="tester_flagged_count", password="pw123456", is_staff=True)
         self.client = APIClient()
         self.client.force_authenticate(user=self.user)
 
