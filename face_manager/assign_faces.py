@@ -566,28 +566,19 @@ class faceAssigner():
             person_data = Face.objects \
                 .filter(faces_person & long_encoded & has_long)
             data = person_data.values_list(
-                'id', 'face_encoding_512', 'face_encoding_512_hv', 'dateTakenUTC',
-                'source_video_file_id', 'face_encoding_lvface_b', 'face_encoding_lvface_b_hv',
+                'id', 'face_encoding_512', 'dateTakenUTC',
+                'source_video_file_id', 'face_encoding_lvface_b',
             )
 
             df = pd.DataFrame(data, columns=[
-                'id', 'face_encoding_512', 'face_encoding_512_hv', 'dateTakenUTC',
-                'source_video_file_id', 'face_encoding_lvface_b', 'face_encoding_lvface_b_hv',
+                'id', 'face_encoding_512', 'dateTakenUTC',
+                'source_video_file_id', 'face_encoding_lvface_b',
             ])
 
-            # Prefers the halfvec mirror -- cut over 2026-11-10 after the
-            # pgvector migration's phase-1 drift validation (float16
-            # rounding error ~1e-5, three orders of magnitude below
-            # CANDIDATE_MARGIN_FLOOR) -- falling back to the float32 value
-            # PER ROW for the rare case still missing its mirror (a small
-            # historical backfill lag, or a test fixture that sets the
-            # float32 field directly without going through
-            # Face.set_embedding()), rather than excluding that row from
-            # the gallery entirely.
-            effective_512 = df['face_encoding_512_hv'].where(
-                df['face_encoding_512_hv'].notna(), df['face_encoding_512']
-            )
-            cmp_embedding = np.array(effective_512.tolist())
+            # face_encoding_512 is halfvec-backed since the 2026-12-03
+            # pgvector cutover (see CLAUDE.md) -- no separate mirror
+            # field to prefer/fall back between anymore.
+            cmp_embedding = np.array(df['face_encoding_512'].tolist())
             norm_list = np.linalg.norm(cmp_embedding, axis=1)
             self.embedding_dict[face_id] = cmp_embedding.T
             assert self.embedding_dict[face_id].shape[0] == 512
@@ -600,18 +591,13 @@ class faceAssigner():
             # is fail-open below LVFACE_VETO_MIN_GALLERY). Filtered in
             # Python, not via the DB query above, so partial LVFace-B
             # coverage never shrinks embedding_dict/threshold_dict (an
-            # independent concern) -- only this dict. Same hv-preferred-
-            # with-per-row-float32-fallback pattern as face_encoding_512
-            # above.
+            # independent concern) -- only this dict.
             lv_sentinel = list(settings.NON_DETECTED_FACE_ENCODING)
-            effective_lv = df['face_encoding_lvface_b_hv'].where(
-                df['face_encoding_lvface_b_hv'].notna(), df['face_encoding_lvface_b']
-            )
-            lv_mask = effective_lv.apply(
+            lv_mask = df['face_encoding_lvface_b'].apply(
                 lambda v: v is not None and v != lv_sentinel
             ).to_numpy()
             if lv_mask.any():
-                lv_embedding = np.array(effective_lv[lv_mask].tolist())
+                lv_embedding = np.array(df['face_encoding_lvface_b'][lv_mask].tolist())
                 # Bounds the per-check cost for a huge gallery (see
                 # LVFACE_VETO_GALLERY_SAMPLE_CAP's own comment) -- a
                 # random subsample, not a truncation, so it doesn't
@@ -685,8 +671,7 @@ class faceAssigner():
             # 7.08GB -> 2.80GB once loaded, and shrank the pickle file
             # itself from 2.4GB to 1.19GB.
             self.candidate_dict[face_id] = df.drop(columns=[
-                'face_encoding_512', 'face_encoding_512_hv',
-                'face_encoding_lvface_b', 'face_encoding_lvface_b_hv',
+                'face_encoding_512', 'face_encoding_lvface_b',
             ])
             assert len(norm_list) == len(self.candidate_dict[face_id])
 
@@ -937,14 +922,9 @@ class faceAssigner():
         unassigned() already does it, unchanged; only the similarity/
         percentile computation is batched, by passing each face's
         finished row through to the existing per-face method."""
-        # Prefers the halfvec mirror (see classify_unassigned()'s own
-        # query_encoding comment for the cutover rationale), falling back
-        # to the float32 field for the rare legacy row somehow still
-        # missing its mirror rather than crashing on a None.
-        encodings = np.stack([
-            np.array(f.face_encoding_512_hv if f.face_encoding_512_hv is not None else f.face_encoding_512)
-            for f in faces
-        ])
+        # face_encoding_512 is halfvec-backed since the 2026-12-03
+        # pgvector cutover (see CLAUDE.md).
+        encodings = np.stack([np.array(f.face_encoding_512) for f in faces])
         norms = np.linalg.norm(encodings, axis=1)
         batch_similarity = (
             (encodings @ self.all_embeddings) / (self.all_norms[None, :] * norms[:, None])
@@ -1219,13 +1199,9 @@ class faceAssigner():
         # a real per-face DB query for the source_image_file FK, since
         # execute()'s queryset doesn't select_related it.)
 
-        # Prefers the halfvec mirror -- cut over 2026-11-10 as part of the
-        # pgvector/halfvec migration (phase 1's drift validation found
-        # float16 rounding error ~1e-5, three orders of magnitude below
-        # CANDIDATE_MARGIN_FLOOR) -- falling back to the float32 field for
-        # the rare legacy row somehow still missing its mirror.
-        query_hv = unassigned_face.face_encoding_512_hv
-        query_encoding = np.array(query_hv if query_hv is not None else unassigned_face.face_encoding_512)
+        # face_encoding_512 is halfvec-backed since the 2026-12-03
+        # pgvector cutover (see CLAUDE.md).
+        query_encoding = np.array(unassigned_face.face_encoding_512)
         query_encoding_norm = np.linalg.norm(query_encoding)
         # comparison_mat = np.ones((len(self.likely_people_ids), self.N_COMPARISONS)) * 999
 
@@ -1443,11 +1419,9 @@ class faceAssigner():
         # AND). A candidate the veto fail-opened on (no LVFace-B data
         # either side) has no entry here, treated as a neutral 0 below.
         lv_margin_by_idx = {}
-        # Prefers the halfvec mirror, same per-row fallback as
-        # query_encoding/embedding_dict above.
-        query_lv_raw = unassigned_face.face_encoding_lvface_b_hv
-        if query_lv_raw is None:
-            query_lv_raw = unassigned_face.face_encoding_lvface_b
+        # face_encoding_lvface_b is halfvec-backed since the 2026-12-03
+        # pgvector cutover (see CLAUDE.md).
+        query_lv_raw = unassigned_face.face_encoding_lvface_b
         if (
             len(possible_idcs) > 0
             and query_lv_raw is not None

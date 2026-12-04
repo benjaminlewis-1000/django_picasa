@@ -35,7 +35,7 @@ from face_manager.verification_clustering import cluster_all_unverified_faces
 from filepopulator.models import Directory, DuplicateFile, ImageFile
 from filepopulator.scripts import create_image_file
 
-from face_manager.tests import make_face, make_person, make_image, make_preexisting_image_row, _tiny_jpeg_bytes, _embedding
+from face_manager.tests import make_face, make_person, make_image, make_preexisting_image_row, _tiny_jpeg_bytes, _embedding, halfvec_round
 
 
 class VideoFaceIOUTrackingTests(unittest.TestCase):
@@ -1060,7 +1060,7 @@ class RemediateVideoFaceGeometryTests(TestCase):
         )
         self.assertIn("1 already fine (1 also got LVFace embeddings", out.getvalue())
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_b, [0.6] * 512)
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.6))
         self.assertEqual(face.box_left, 10)  # box/kps genuinely unchanged, only LVFace was added
 
     def test_ok_face_hdr_source_does_not_crash_extract_frame_near_timestamp(self):
@@ -1146,7 +1146,7 @@ class RemediateVideoFaceGeometryTests(TestCase):
             call_command('remediate_video_face_geometry', stdout=out)
         mock_lvface.embed_from_image_array.assert_not_called()
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_b, [0.9] * 512)
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.9))
 
     def test_ok_face_dry_run_does_not_save_lvface(self):
         face = self._make_video_face()
@@ -1214,7 +1214,7 @@ class RemediateVideoFaceGeometryTests(TestCase):
         )
         self.assertIn("1 fixed", out.getvalue())
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_512, [0.3] * 512)
+        self.assertEqual(face.face_encoding_512, halfvec_round(0.3))
 
     def test_fixed_face_also_gets_lvface_embeddings_from_the_same_frame(self):
         """The frame/kps are already decoded for the geometry fix -- LVFace-
@@ -1246,9 +1246,9 @@ class RemediateVideoFaceGeometryTests(TestCase):
             self.assertTrue(kwargs['input_is_bgr'])
         self.assertIn("1 also got LVFace embeddings", out.getvalue())
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_s, [0.1] * 512)
-        self.assertEqual(face.face_encoding_lvface_b, [0.2] * 512)
-        self.assertEqual(face.face_encoding_lvface_l, [0.3] * 512)
+        self.assertEqual(face.face_encoding_lvface_s, halfvec_round(0.1))
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.2))
+        self.assertEqual(face.face_encoding_lvface_l, halfvec_round(0.3))
 
     def test_lvface_sizes_can_be_restricted_via_flag(self):
         face = self._make_video_face()
@@ -1268,7 +1268,7 @@ class RemediateVideoFaceGeometryTests(TestCase):
         mock_lvface.embed_from_image_array.assert_called_once()
         self.assertEqual(mock_lvface.embed_from_image_array.call_args.kwargs['size'], 'B')
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_b, [0.2] * 512)
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.2))
         self.assertIsNone(face.face_encoding_lvface_s)
         self.assertIsNone(face.face_encoding_lvface_l)
 
@@ -1403,9 +1403,8 @@ class RemediateVideoFaceGeometryTests(TestCase):
         self.assertIn("1 fixed via a confident nearby detection", out.getvalue())
         self.assertIn("1 of the above had no thumbnail file on disk at all", out.getvalue())
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_512, [0.4] * 512)
-        self.assertEqual(face.face_encoding_lvface_b, [0.6] * 512)
-        self.assertEqual(face.face_encoding_lvface_b, [0.6] * 512)
+        self.assertEqual(face.face_encoding_512, halfvec_round(0.4))
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.6))
 
     def test_concurrent_run_is_skipped_not_raced(self):
         """Real bug this whole fix exists for (2026-11-09, see CLAUDE.md):

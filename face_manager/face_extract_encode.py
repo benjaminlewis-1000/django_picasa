@@ -1278,7 +1278,7 @@ class FaceExtractor(object):
             return
 
         face.set_embedding('face_encoding_lvface_b', embedding.tolist())
-        face.save(update_fields=['face_encoding_lvface_b', 'face_encoding_lvface_b_hv'])
+        face.save(update_fields=['face_encoding_lvface_b'])
 
     def _reencode_missing_faces_locked(self, collection=None, lvface_max_runtime_seconds='default',
                                         shard_index=None, total_shards=None):
@@ -1312,14 +1312,8 @@ class FaceExtractor(object):
         image_q = (
             Q(source_image_file__isnull=False)
             & (
-                # Filters on the halfvec mirrors, not the float32 fields
-                # directly -- safe since every write goes through
-                # Face.set_embedding() and the one historical gap between
-                # them has been backfilled (see CLAUDE.md's pgvector
-                # investigation), so the two fields' null-ness is
-                # identical.
-                Q(face_encoding_512_hv__isnull=True) | Q(face_encoding_512_hv=settings.NON_DETECTED_FACE_ENCODING)
-                | Q(face_encoding_lvface_b_hv__isnull=True)
+                Q(face_encoding_512__isnull=True) | Q(face_encoding_512=settings.NON_DETECTED_FACE_ENCODING)
+                | Q(face_encoding_lvface_b__isnull=True)
             )
             & not_below_det_floor & not_below_size_floor
         )
@@ -1563,7 +1557,7 @@ class FaceExtractor(object):
             if insight_touched:
                 face.save()
             elif lvface_touched:
-                face.save(update_fields=['face_encoding_lvface_b', 'face_encoding_lvface_b_hv'])
+                face.save(update_fields=['face_encoding_lvface_b'])
 
             # Covers this face's own native allocations (image decode,
             # ONNX inference buffers) before moving to the next --

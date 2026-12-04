@@ -148,7 +148,7 @@ class Command(BaseCommand):
                     if emb is None:
                         continue
                     face.set_embedding(field, emb.tolist())
-                    face.save(update_fields=[field, Face.EMBEDDING_FIELD_HV_MIRRORS[field]])
+                    face.save(update_fields=[field])
                     any_saved = True
                 stats['embedded' if any_saved else 'no_sizes_needed'] += 1
 

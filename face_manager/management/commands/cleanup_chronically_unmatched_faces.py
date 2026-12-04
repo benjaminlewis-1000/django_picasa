@@ -40,7 +40,12 @@ class Command(BaseCommand):
         qs = Face.objects.filter(
             reencoded=True,
             source_image_file__orientation__in=[6, 8],
-            face_encoding_512__0=settings.NON_DETECTED_FACE_ENCODING[0],
+            # face_encoding_512 is halfvec-backed since the 2026-12-03
+            # pgvector cutover (see CLAUDE.md) -- per-element index
+            # lookups (the old `__0` transform) aren't supported on
+            # HalfVectorField, but full-vector equality is, so this is
+            # now a real equality check instead of a first-element one.
+            face_encoding_512=settings.NON_DETECTED_FACE_ENCODING,
         )
 
         face_ids = list(qs.values_list('id', flat=True))

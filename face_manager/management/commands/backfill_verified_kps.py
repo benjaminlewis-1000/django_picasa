@@ -377,7 +377,7 @@ class Command(BaseCommand):
                 continue
             field = f'face_encoding_lvface_{size.lower()}'
             face.set_embedding(field, emb.tolist())
-            face.save(update_fields=[field, Face.EMBEDDING_FIELD_HV_MIRRORS[field]])
+            face.save(update_fields=[field])
             any_lvface_saved = True
         return any_lvface_saved
 
@@ -416,7 +416,7 @@ class Command(BaseCommand):
             if emb is None:
                 continue
             face.set_embedding(field, emb.tolist())
-            face.save(update_fields=[field, Face.EMBEDDING_FIELD_HV_MIRRORS[field]])
+            face.save(update_fields=[field])
             stats['saved_lvface_only'] += 1
             any_lvface_saved = True
         return any_lvface_saved
@@ -461,7 +461,7 @@ class Command(BaseCommand):
         for size in lvface_sizes:
             field = f'face_encoding_lvface_{size.lower()}'
             face.set_embedding(field, sentinel)
-            update_fields += [field, Face.EMBEDDING_FIELD_HV_MIRRORS[field]]
+            update_fields.append(field)
         face.save(update_fields=update_fields)
         stats['marked_no_face_found'] += 1
 
@@ -556,7 +556,7 @@ class Command(BaseCommand):
         # reasons rather than needing to be scoped to just the
         # kps-missing case.
         trigger_image_ids = base_trigger_filter_qs.exclude(
-            face_encoding_512_hv=sentinel
+            face_encoding_512=sentinel
         ).exclude(kps_unrecoverable=True).values_list('source_image_file_id', flat=True).distinct()
 
         trigger_images = ImageFile.objects.filter(id__in=trigger_image_ids)

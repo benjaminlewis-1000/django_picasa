@@ -239,10 +239,23 @@ class Face(models.Model):
 
     reencoded = models.BooleanField(default=False)
 
-    face_encoding_512 = ArrayField(
-                            SingleFloatField(),
-                            size=512, blank=True, null=True
-                        )
+    # CUTOVER COMPLETE (2026-12-03, see CLAUDE.md's pgvector investigation):
+    # these 4 fields are now backed by halfvec (float16) storage, not the
+    # original float32 ArrayField -- done via a plain `ALTER TABLE ...
+    # RENAME COLUMN` (pure catalog metadata, no table rewrite) swapping
+    # each field's already-fully-backfilled `_hv` mirror column into this
+    # name, and renaming the OLD float32 column aside to `_f32_legacy`
+    # (kept, not dropped yet -- see those fields' own comment below).
+    # Every call site that reads/writes these fields by their plain name
+    # (the vast majority of the codebase) needed NO changes at all, since
+    # the column identity/name never changed, only its underlying type --
+    # this is exactly why the rename approach was chosen over keeping a
+    # separate `_hv` field forever. Validated empirically before cutting
+    # over: real cosine-similarity drift from float16 rounding is ~1e-5
+    # on average, max ~7e-5 even in the classification-relevant 0.3-0.7
+    # similarity band -- three orders of magnitude below this project's
+    # tightest real threshold margin (CANDIDATE_MARGIN_FLOOR=0.03).
+    face_encoding_512 = HalfVectorField(dimensions=512, blank=True, null=True)
 
     # LVFace-B (ViT) embedding -- see Person.use_lvface_verification's own
     # docstring for the full investigation. Populated going forward by
@@ -252,21 +265,14 @@ class Face(models.Model):
     # galleries -- per the user's explicit call (2026-10-25) that having
     # this ready for the whole library is worth the ongoing extraction
     # cost, even though only one person (so far) has the veto gate
-    # itself turned on. Existing faces predating this field are covered
-    # by the one-time `backfill_lvface_encoding` management command
-    # (same resumable/checkpointed shape as backfill_det_score) --
-    # expect that to take 2-3 days of continuous single-threaded CPU
-    # time for the full ~638k-face library, since LVFace-B inference
-    # (~0.3-0.4s/face on CPU) is far more expensive than insightface's
-    # own lightweight detector. NULL means "not yet backfilled" (a real,
+    # itself turned on. NULL means "not yet backfilled" (a real,
     # temporary gap during the backfill's run), not "intentionally
     # skipped" -- classify_unassigned() treats a NULL query or gallery
     # embedding here the same way it already treats a NULL det_score:
     # skip the LVFace half of the gate rather than blocking outright.
-    face_encoding_lvface_b = ArrayField(
-                            SingleFloatField(),
-                            size=512, blank=True, null=True
-                        )
+    # halfvec-backed since the 2026-12-03 cutover, same as face_encoding_512
+    # above.
+    face_encoding_lvface_b = HalfVectorField(dimensions=512, blank=True, null=True)
 
     # LVFace-S and LVFace-L (the smaller/larger published Glint360K
     # variants, alongside B above) -- added 2026-10-26 to properly
@@ -277,59 +283,34 @@ class Face(models.Model):
     # by the rigorous redetect+bipartite-match+verify backfill (see
     # CLAUDE.md), not the live extraction pipeline -- these two sizes
     # are investigation-only for now, not wired into any live gate.
-    face_encoding_lvface_s = ArrayField(
-                            SingleFloatField(),
-                            size=512, blank=True, null=True
-                        )
-    face_encoding_lvface_l = ArrayField(
-                            SingleFloatField(),
-                            size=512, blank=True, null=True
-                        )
+    # halfvec-backed since the 2026-12-03 cutover, same as the fields above.
+    face_encoding_lvface_s = HalfVectorField(dimensions=512, blank=True, null=True)
+    face_encoding_lvface_l = HalfVectorField(dimensions=512, blank=True, null=True)
 
-    # ADDITIVE, dual-write-phase halfvec (float16) mirrors of the 4
-    # embedding fields above (2026-10-30 -- see CLAUDE.md's pgvector
-    # investigation). Validated empirically before building this,
-    # not assumed: real cosine-similarity drift from float16 rounding
-    # is ~1e-5 on average, max ~7e-5 even in the classification-relevant
-    # 0.3-0.7 similarity band -- three orders of magnitude below this
-    # project's tightest real threshold margin (CANDIDATE_MARGIN_FLOOR=
-    # 0.03) -- and a real pg_dump/pg_restore spike confirmed backups
-    # restore cleanly PROVIDED the target Postgres also has the vector
-    # extension built in (now true for both master's Dockerfile_postgres
-    # and a rebuilt db_picasa_dev; NOT yet true for the live, still-
-    # running db_picasa/picasa_api containers -- deliberately deferred,
-    # see the deploy note elsewhere in this file, since multi-day
-    # backfill/remediation jobs were actively running in picasa_api at
-    # the time these fields were added).
-    #
-    # These are NOT yet read by anything -- this is purely the additive
-    # schema step. Every WRITE call site (face_extract_encode.py,
-    # video_face_pipeline.py, the LVFace/verified-kps backfill commands,
-    # remediate_video_face_geometry.py, etc.) needs to be updated to
-    # dual-write these alongside the existing float32 ArrayField, THEN a
-    # one-time backfill converts every existing row, THEN (only once
-    # verified against real restored/backfilled data) read call sites
-    # cut over one subsystem at a time, THEN -- only after a real bake-in
-    # period and a fresh backup -- the old float32 columns get dropped to
-    # actually reclaim the storage. Nothing here is a cutover by itself.
-    #
-    # A real, confirmed ORM-compatibility gap, found via a direct spike
-    # (not assumed): exact-equality lookups (`filter(field=value)`,
-    # `~Q(field=value)`) work correctly against HalfVectorField -- every
-    # one of the 8 real NON_DETECTED_FACE_ENCODING sentinel-equality call
-    # sites (assign_faces.py x4, verification_clustering.py,
-    # face_extract_encode.py, redetect_sar_affected_videos.py) will work
-    # unmodified once cut over. Per-element index lookups (Django's
-    # ArrayField `__0` transform, SQL `emb[1]`) do NOT work --
-    # HalfVectorField raises a clean FieldError, not a silent wrong
-    # result -- so cleanup_chronically_unmatched_faces.py's
-    # `face_encoding_512__0=...` check needs a small rewrite (full-vector
-    # equality instead of a first-element check) before that file can be
-    # cut over; not yet done.
-    face_encoding_512_hv = HalfVectorField(dimensions=512, blank=True, null=True)
-    face_encoding_lvface_b_hv = HalfVectorField(dimensions=512, blank=True, null=True)
-    face_encoding_lvface_s_hv = HalfVectorField(dimensions=512, blank=True, null=True)
-    face_encoding_lvface_l_hv = HalfVectorField(dimensions=512, blank=True, null=True)
+    # The ORIGINAL float32 data for the 4 fields above, renamed aside
+    # (not dropped) by the 2026-12-03 cutover -- an extra in-database
+    # safety net during the bake-in period, on top of the dated backup
+    # taken before the cutover migration ran. Nothing reads or writes
+    # these going forward; they exist purely so the cutover is cheaply
+    # reversible (another RENAME COLUMN swap) without needing a full
+    # restore, for as long as they're kept. A follow-up migration will
+    # drop them once the halfvec cutover has baked in -- see CLAUDE.md.
+    face_encoding_512_f32_legacy = ArrayField(
+                            SingleFloatField(),
+                            size=512, blank=True, null=True
+                        )
+    face_encoding_lvface_b_f32_legacy = ArrayField(
+                            SingleFloatField(),
+                            size=512, blank=True, null=True
+                        )
+    face_encoding_lvface_s_f32_legacy = ArrayField(
+                            SingleFloatField(),
+                            size=512, blank=True, null=True
+                        )
+    face_encoding_lvface_l_f32_legacy = ArrayField(
+                            SingleFloatField(),
+                            size=512, blank=True, null=True
+                        )
 
     # The 5 facial landmark points (left eye, right eye, nose, left mouth
     # corner, right mouth corner) InsightFace's detector produces, flattened
@@ -777,53 +758,33 @@ class Face(models.Model):
         reject_list.append(person_id)
         self.rejected_fields = list(set(reject_list))
 
-    EMBEDDING_FIELD_HV_MIRRORS = {
-        'face_encoding_512': 'face_encoding_512_hv',
-        'face_encoding_lvface_b': 'face_encoding_lvface_b_hv',
-        'face_encoding_lvface_s': 'face_encoding_lvface_s_hv',
-        'face_encoding_lvface_l': 'face_encoding_lvface_l_hv',
-    }
-
     def set_embedding(self, field_name, value):
-        """Sets BOTH `field_name` (one of the 4 existing float32
-        ArrayField embedding columns) and its halfvec mirror together --
-        the single write path for the dual-write phase of the pgvector/
-        halfvec migration (2026-10-30, see CLAUDE.md's pgvector
-        investigation). Every real write call site across the codebase
-        should go through this instead of a bare attribute assignment,
-        so the two columns can never silently drift apart by a call
-        site forgetting the mirror. `value` may be a real embedding
-        (list/tolist()-able array) or None (clears both) -- the sentinel
-        NON_DETECTED_FACE_ENCODING/REENCODE_DEFAULT_ENCODING values are
-        valid `value`s too, same as the float32 field already treats
-        them (a non-face marker, not something requiring special
-        handling here -- halfvec doesn't care, it's just another
-        vector). Does NOT save() -- same convention as the rest of this
-        model's setter-only helpers (e.g. add_to_rejected_fields)."""
-        hv_field = self.EMBEDDING_FIELD_HV_MIRRORS[field_name]
+        """Sets one of the 4 embedding fields (field_name, e.g.
+        'face_encoding_512'). Historically (2026-10-30 through
+        2026-12-03) this also wrote a separate `_hv` halfvec mirror
+        column during the pgvector dual-write phase -- that mirror was
+        cut over into `field_name` itself on 2026-12-03 (a plain
+        `ALTER TABLE ... RENAME COLUMN`, see CLAUDE.md's pgvector
+        investigation), so field_name now IS the halfvec column and
+        there is nothing left to mirror. This helper is kept only so
+        every existing call site (which already passes a plain field
+        name, never the old `_hv` name) keeps working unchanged. `value`
+        may be a real embedding (list/tolist()-able array) or None. Does
+        NOT save() -- same convention as the rest of this model's
+        setter-only helpers (e.g. add_to_rejected_fields)."""
         value = value.tolist() if hasattr(value, 'tolist') else value
         setattr(self, field_name, value)
-        setattr(self, hv_field, value)
 
     def get_effective_embedding(self, field_name):
-        """The read-side counterpart to set_embedding() -- prefers the
-        halfvec mirror, falling back to the original float32 field only
-        if the mirror is somehow unset (shouldn't happen going forward
-        now that every write goes through set_embedding(), but a cheap
-        safety net rather than an assumption, same reasoning
-        classify_unassigned() already applied to face_encoding_512/
-        face_encoding_lvface_b before this helper existed -- see
-        CLAUDE.md's pgvector investigation). Returns None if neither is
-        set, a plain list otherwise (pgvector's HalfVectorField already
-        decodes to a plain Python list/float sequence, same shape as
-        the ArrayField it mirrors -- no caller-visible type difference).
-        Every direct read of one of the 4 embedding fields should go
-        through this instead of the bare attribute, so the float32
-        columns can eventually be dropped without hunting down every
-        call site again."""
-        hv_field = self.EMBEDDING_FIELD_HV_MIRRORS[field_name]
-        hv_value = getattr(self, hv_field)
-        return hv_value if hv_value is not None else getattr(self, field_name)
+        """Returns the current value of one of the 4 embedding fields.
+        Historically (see set_embedding()'s own docstring) this preferred
+        a separate `_hv` halfvec mirror with a float32 fallback -- that
+        mirror no longer exists as a separate column since the
+        2026-12-03 cutover, so this is now a plain passthrough. Kept for
+        the same reason as set_embedding(): every existing call site
+        already passes the plain field name and keeps working
+        unchanged."""
+        return getattr(self, field_name)
 
 
 def clear_confirmed_ignore_face_encodings():
@@ -845,11 +806,7 @@ def clear_confirmed_ignore_face_encodings():
     qs = Face.objects.filter(
         declared_name__person_name__in=[settings.SOFT_IGNORE_NAME, '.realignore'],
     ).exclude(face_encoding_512__isnull=True)
-    # Clears the halfvec mirror alongside the float32 field (dual-write
-    # phase, see CLAUDE.md's pgvector investigation) -- a cleared field
-    # should stay cleared on BOTH, not leave a stale halfvec value
-    # behind once face_encoding_512 itself is gone.
-    return qs.update(face_encoding_512=None, face_encoding_512_hv=None)
+    return qs.update(face_encoding_512=None)
 
 
 def clear_encodings_below_collection_floor(collection=None, dry_run=False):
@@ -892,7 +849,7 @@ def clear_encodings_below_collection_floor(collection=None, dry_run=False):
     from filepopulator.models import below_collection_floor
 
     BATCH_SIZE = 5000
-    update_fields = ['face_encoding_512', 'face_encoding_512_hv']
+    update_fields = ['face_encoding_512']
     for poss_idx in range(1, Face.NUM_POSSIBLE_IDENTITIES + 1):
         update_fields.append(f'poss_ident{poss_idx}')
         update_fields.append(f'weight_{poss_idx}')
@@ -919,7 +876,6 @@ def clear_encodings_below_collection_floor(collection=None, dry_run=False):
         cleared += 1
         if not dry_run:
             face.face_encoding_512 = None
-            face.face_encoding_512_hv = None
             for poss_idx in range(1, Face.NUM_POSSIBLE_IDENTITIES + 1):
                 setattr(face, f'poss_ident{poss_idx}', None)
                 setattr(face, f'weight_{poss_idx}', 0.0)
