@@ -111,13 +111,29 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
   commit, not yet reviewed/tested/merged -- don't assume it's finished or correct without
   re-checking. Generalizing the resume-commands into something more durable than re-typing a long
   `docker exec -d` line is also flagged as wanted but not designed.
-- **pgvector/halfvec migration -- phase 4 (backfill) is DONE (2026-11-03, confirmed: 471,291
-  faces, near-zero residual gap).** See the dated write-up (search "pgvector/halfvec
-  embedding-storage migration") for phases 1-4, and the 2026-11-03 "session status snapshot" entry
-  for the phase-4-complete confirmation. **Phases 5-8 (verify, cut over `assign_faces.py`'s reads,
-  bake-in, drop old columns) still not started** -- nothing reads any `_hv` column yet. LVFace-S/L
-  are still stuck flat (now ~5% coverage, still nothing actively populating them beyond one-off
-  investigation work) -- not blocking, investigation-only.
+- **DONE (2026-12-03): pgvector/halfvec cutover is fully live in production -- the 4 embedding
+  columns are now halfvec-typed under their ORIGINAL names, not a separate `_hv` mirror.** The
+  originally-planned phases 5-8 (verify, migrate `assign_faces.py`'s reads to a mirror field,
+  bake-in, drop the old columns) were superseded by a simpler approach the user proposed directly:
+  rather than migrating every read/write site to prefer a second field, `ALTER TABLE ... RENAME
+  COLUMN` swapped column identity instead -- the already-fully-backfilled `_hv` column was renamed
+  into the field's own live name, and the old float32 column was renamed aside to `_f32_legacy`
+  (kept, not dropped -- an in-database safety net during bake-in). Since the column *name* never
+  changed, every one of this codebase's existing read/write call sites needed zero changes -- this
+  is what makes it safe: there's no longer any risk of a new halfvec-only face being silently
+  excluded from classification eligibility by a stale mirror-field check (the exact risk that
+  originally blocked just turning off the float32 dual-write). See migration
+  `face_manager/migrations/0027_pgvector_halfvec_cutover.py` (a `SeparateDatabaseAndState` wrapping
+  plain `RunSQL` renames, so Django's own migration state matches what `makemigrations` would have
+  generated while the actual SQL run is a pure, instant, non-rewriting rename) and commit `b2e900b`
+  for the full write-up of what changed and why. Deployed same day: migration applied live,
+  gunicorn/celery both restarted to pick up the new code, verified healthy (zero new
+  `ApplicationError` entries since the restart, `check_schema_freshness()` clean, a live query
+  against the renamed column returns the correct type/count). **Still open**: a bake-in period
+  (just starting now that this is live), then -- only after a fresh backup -- dropping the 4
+  `_f32_legacy` columns to actually reclaim storage. LVFace-S/L are still stuck flat (~5% coverage,
+  nothing actively populating them beyond one-off investigation work) -- not blocking, unaffected
+  by this cutover either way.
 - **LVFace-B threshold re-validated at scale (2026-11-10), and the earlier "<0.4% FPR" figure
   does not hold once measured realistically -- HOW to integrate it into the live
   `classify_unassigned()` pipeline is still a genuinely open, unmade decision.** Re-ran the
