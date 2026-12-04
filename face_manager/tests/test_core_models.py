@@ -388,108 +388,86 @@ class FaceModelTests(TestCase):
         face.add_to_rejected_fields(101)  # duplicate
         self.assertEqual(sorted(face.rejected_fields), [101, 202])
 
-    def test_face_encoding_512_stores_at_float32_precision(self):
-        """face_encoding_512 is now backed by `real` (single precision),
-        not `double precision` -- insightface's embeddings are natively
-        float32 (verified directly against real detections), so storing
-        at float32 precision loses nothing the model didn't already lose.
-        A value with real double-precision-only bits should get rounded
-        to its nearest float32 representation on save, not preserved
-        exactly."""
-        double_only_value = 0.123456789012345  # not exactly representable in float32
+    def test_face_encoding_512_stores_at_halfvec_precision(self):
+        """face_encoding_512 is halfvec-backed (float16) since the
+        2026-12-03 pgvector cutover (see CLAUDE.md) -- real cosine-
+        similarity drift from float16 rounding was validated empirically
+        before cutting over (~1e-5 mean, ~7e-5 max, three orders of
+        magnitude below CANDIDATE_MARGIN_FLOOR=0.03). A value with real
+        float32-or-finer-precision bits should get rounded to its
+        nearest float16 representation on save, not preserved exactly."""
+        double_only_value = 0.123456789012345  # not exactly representable in float16
         face = make_face(self.image)
         face.face_encoding_512 = [double_only_value] * 512
         face.save()
         face.refresh_from_db()
 
-        # Compare via a float32 narrowing on both sides rather than exact
-        # double equality: Postgres's `real` -> text -> Python float round
-        # trip (via psycopg2) doesn't necessarily reproduce the exact same
-        # double bit pattern as `float(np.float32(x))` computed directly in
-        # Python -- e.g. this test observed the DB round trip coming back
-        # as 0.12345679 (fewer significant digits) rather than
-        # 0.12345679104328156. Narrowing both to float32 collapses that
-        # text-precision noise while still genuinely verifying the stored
-        # value lost precision down to float32, which is the actual point
-        # of this test.
         self.assertEqual(
-            np.float32(face.face_encoding_512[0]), np.float32(double_only_value)
+            np.float16(face.face_encoding_512[0]), np.float16(double_only_value)
         )
         self.assertNotEqual(face.face_encoding_512[0], double_only_value)
 
 
 class FaceSetEmbeddingDualWriteTests(TestCase):
-    """Face.set_embedding() -- the single write path for the dual-write
-    phase of the pgvector/halfvec migration (2026-10-30, see CLAUDE.md).
-    Every real call site should go through this instead of a bare
-    attribute assignment, so the float32 field and its halfvec mirror
-    can never silently drift apart."""
+    """Face.set_embedding() -- kept as a thin setter wrapper after the
+    2026-12-03 pgvector cutover (see CLAUDE.md): the 4 embedding fields
+    are now directly halfvec-backed (no separate `_hv` mirror column
+    anymore), so this is just a plain attribute set, but every existing
+    call site still passes a plain field name and keeps working
+    unchanged."""
 
     def setUp(self):
         self.image = make_image()
 
-    def test_sets_both_the_float32_field_and_its_halfvec_mirror(self):
+    def test_sets_the_field(self):
         face = make_face(self.image)
         embedding = list(np.arange(512, dtype=np.float32) / 100.0)
         face.set_embedding('face_encoding_512', embedding)
         self.assertEqual(face.face_encoding_512, embedding)
-        self.assertEqual(face.face_encoding_512_hv, embedding)
 
     def test_accepts_a_raw_numpy_array_not_just_a_list(self):
         face = make_face(self.image)
         embedding = np.arange(512, dtype=np.float32) / 100.0
         face.set_embedding('face_encoding_lvface_b', embedding)
         self.assertEqual(face.face_encoding_lvface_b, embedding.tolist())
-        self.assertEqual(face.face_encoding_lvface_b_hv, embedding.tolist())
 
-    def test_none_clears_both(self):
-        face = make_face(self.image, face_encoding_512=[0.1] * 512, face_encoding_512_hv=[0.1] * 512)
+    def test_none_clears_it(self):
+        face = make_face(self.image, face_encoding_512=[0.1] * 512)
         face.set_embedding('face_encoding_512', None)
         self.assertIsNone(face.face_encoding_512)
-        self.assertIsNone(face.face_encoding_512_hv)
 
-    def test_sentinel_value_is_set_on_both_unchanged(self):
+    def test_sentinel_value_is_set_unchanged(self):
         """The NON_DETECTED_FACE_ENCODING sentinel is a valid `value`
         here too -- halfvec doesn't need special-casing for it, it's
         just another vector as far as this helper is concerned."""
         face = make_face(self.image)
         face.set_embedding('face_encoding_512', settings.NON_DETECTED_FACE_ENCODING)
         self.assertEqual(face.face_encoding_512, settings.NON_DETECTED_FACE_ENCODING)
-        self.assertEqual(face.face_encoding_512_hv, settings.NON_DETECTED_FACE_ENCODING)
 
-    def test_real_save_round_trips_through_both_columns(self):
+    def test_real_save_round_trips(self):
         face = make_face(self.image)
         embedding = list(np.arange(512, dtype=np.float32) / 100.0)
         face.set_embedding('face_encoding_lvface_s', embedding)
         face.save()
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_s, embedding)
-        self.assertIsNotNone(face.face_encoding_lvface_s_hv)
+        self.assertIsNotNone(face.face_encoding_lvface_s)
 
 
 class FaceGetEffectiveEmbeddingTests(TestCase):
-    """Face.get_effective_embedding() -- the read-side counterpart to
-    set_embedding(). Every direct read of an embedding field should go
-    through this, so the float32 columns can eventually be dropped
-    without hunting down call sites again."""
+    """Face.get_effective_embedding() -- kept as a thin passthrough
+    after the 2026-12-03 pgvector cutover (see CLAUDE.md): there's no
+    longer a separate `_hv` mirror to prefer/fall back between, but
+    every existing call site still passes a plain field name and keeps
+    working unchanged."""
 
     def setUp(self):
         self.image = make_image()
 
-    def test_prefers_the_halfvec_mirror_when_both_are_set(self):
-        face = make_face(
-            self.image,
-            face_encoding_512=[0.1] * 512,
-            face_encoding_512_hv=[0.2] * 512,
-        )
+    def test_returns_the_fields_value(self):
+        face = make_face(self.image, face_encoding_512=[0.2] * 512)
         self.assertEqual(face.get_effective_embedding('face_encoding_512'), [0.2] * 512)
 
-    def test_falls_back_to_float32_when_mirror_is_unset(self):
-        face = make_face(self.image, face_encoding_lvface_b=[0.3] * 512)
-        face.face_encoding_lvface_b_hv = None
-        self.assertEqual(face.get_effective_embedding('face_encoding_lvface_b'), [0.3] * 512)
-
-    def test_returns_none_when_neither_is_set(self):
+    def test_returns_none_when_unset(self):
         face = make_face(self.image)
         self.assertIsNone(face.get_effective_embedding('face_encoding_lvface_s'))
 

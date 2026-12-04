@@ -110,6 +110,28 @@ def make_preexisting_image_row(path):
     return ImageFile.objects.get(filename=path)
 
 
+def halfvec_round(value, size=512):
+    """Returns `[value] * size` rounded the same way a real Face
+    embedding field (halfvec-backed since the 2026-12-03 pgvector
+    cutover, see CLAUDE.md) actually comes back once saved and
+    reloaded. Use this instead of a bare `[value] * 512` literal when
+    asserting an embedding field's exact stored value -- most decimal
+    values (0.3, 0.7, 0.9, etc.) aren't exactly representable in
+    float16, so comparing against the raw literal fails even though
+    the stored value is correct. Two rounding steps, confirmed
+    empirically against a real round trip, not just theorized: (1)
+    float16 quantization itself, and (2) Postgres's own halfvec text
+    output format further shortens that to the minimal decimal string
+    that still round-trips to the same float32 bit pattern (the same
+    algorithm numpy's own `str(np.float32(...))` uses, confirmed to
+    match a real round trip exactly for 9 representative values) --
+    rounding only through float16 without this second step (e.g.
+    `np.float16(0.4)` -> `0.39990234375`) still mismatches the real
+    stored/reloaded value (`0.39990234`)."""
+    rounded = float(str(np.float32(np.float16(value))))
+    return [rounded] * size
+
+
 def make_face(image_file, declared_name=None, **overrides):
     if declared_name is None:
         declared_name = make_person("Test Person")

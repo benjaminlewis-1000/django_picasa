@@ -35,7 +35,7 @@ from face_manager.verification_clustering import cluster_all_unverified_faces
 from filepopulator.models import Directory, DuplicateFile, ImageFile
 from filepopulator.scripts import create_image_file
 
-from face_manager.tests import make_face, make_person, make_image, make_preexisting_image_row, _tiny_jpeg_bytes, _embedding
+from face_manager.tests import make_face, make_person, make_image, make_preexisting_image_row, _tiny_jpeg_bytes, _embedding, halfvec_round
 
 
 class FlattenKpsTests(unittest.TestCase):
@@ -136,7 +136,7 @@ class ReencodeMissingFacesTests(TestCase):
         self.extractor.reencode_missing_faces()
 
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_512, [0.4] * 512)
+        self.assertEqual(face.face_encoding_512, halfvec_round(0.4))
         self.assertTrue(face.reencoded)
 
     def test_non_detected_sentinel_on_ignore_face_is_still_excluded(self):
@@ -272,15 +272,15 @@ class ReencodeMissingFacesTests(TestCase):
         self.extractor.reencode_missing_faces()
 
         face.refresh_from_db()
-        # face_encoding_512 is stored at float32 precision (see
-        # test_face_encoding_512_stores_at_float32_precision) -- compare
-        # with a tolerance rather than exact equality against the
-        # float64-computed settings constant, both to be correct about
-        # what the DB actually guarantees and to avoid unittest's
-        # list-diff (difflib recursion crashes on a 512-element mismatch
-        # rather than reporting a clean failure).
+        # face_encoding_512 is halfvec (float16) backed since the
+        # 2026-12-03 pgvector cutover (see CLAUDE.md) -- compare with a
+        # tolerance rather than exact equality against the float64-
+        # computed settings constant, both to be correct about what the
+        # DB actually guarantees and to avoid unittest's list-diff
+        # (difflib recursion crashes on a 512-element mismatch rather
+        # than reporting a clean failure).
         np.testing.assert_allclose(
-            np.array(face.face_encoding_512), np.array(settings.REENCODE_DEFAULT_ENCODING), rtol=1e-6, atol=1e-6
+            np.array(face.face_encoding_512), np.array(settings.REENCODE_DEFAULT_ENCODING), rtol=1e-2, atol=1e-3
         )
         self.assertFalse(face.reencoded)
         self.assertIsNone(face.kps)
@@ -314,7 +314,7 @@ class ReencodeMissingFacesTests(TestCase):
             self.extractor.reencode_missing_faces()
 
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_b, [0.4] * 512)
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.4))
         self.assertEqual(face.face_encoding_512, [0.5] * 512)  # untouched
         self.assertFalse(face.reencoded)  # insight never ran
         self.mock_face_analysis.get.assert_not_called()
@@ -360,7 +360,7 @@ class ReencodeMissingFacesTests(TestCase):
 
         face.refresh_from_db()
         self.assertIsNotNone(face.kps)  # recovered by the crop-redetect path
-        self.assertEqual(face.face_encoding_lvface_b, [0.55] * 512)
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.55))
         mock_lv.assert_called_once()
         # The recovered (absolute-coordinate) kps is what LVFace-B should
         # have been called with, not the raw crop-local values.
@@ -461,7 +461,7 @@ class ReencodeMissingFacesTests(TestCase):
 
         mock_lv.assert_not_called()
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_512, [0.7] * 512)
+        self.assertEqual(face.face_encoding_512, halfvec_round(0.7))
         self.assertIsNone(face.face_encoding_lvface_b)
 
     @override_settings(LVFACE_ENCODING_ENABLED=True)
@@ -548,7 +548,7 @@ class ReencodeMissingFacesTests(TestCase):
                 self.extractor.reencode_missing_faces(shard_index=shard_index, total_shards=total_shards)
         for face in video_faces:
             face.refresh_from_db()
-            self.assertEqual(face.face_encoding_lvface_b, [0.6] * 512)
+            self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.6))
 
     def test_collection_scoped_call_never_includes_video(self):
         # collection is an image-only concept (no PhotoCollection
@@ -653,7 +653,7 @@ class ReencodeMissingFacesTests(TestCase):
         mock_reset.assert_called_once()
         for face in faces:
             face.refresh_from_db()
-            self.assertEqual(face.face_encoding_lvface_b, [0.3] * 512)
+            self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.3))
 
     def test_shard_filters_to_matching_ids_only(self):
         # Core correctness property of the parallel backfill (2026-10-25,
@@ -685,7 +685,7 @@ class ReencodeMissingFacesTests(TestCase):
         # by construction, so double-processing isn't reachable here).
         for face in faces:
             face.refresh_from_db()
-            self.assertEqual(face.face_encoding_512, [0.4] * 512)
+            self.assertEqual(face.face_encoding_512, halfvec_round(0.4))
 
     def test_different_shards_use_independent_locks(self):
         # A real race this is meant to allow, not prevent: two DIFFERENT
@@ -733,7 +733,7 @@ class ReencodeMissingFacesTests(TestCase):
             other.close()
 
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_512, [0.6] * 512)
+        self.assertEqual(face.face_encoding_512, halfvec_round(0.6))
 
 
 @override_settings(MEDIA_ROOT="/tmp/face_manager_test_media")
@@ -821,7 +821,7 @@ class ReencodeMissingFacesMismatchedKpsTransactionTests(TransactionTestCase):
 
         face.refresh_from_db()
         buggy_recognition.get.assert_not_called()
-        self.assertEqual(face.face_encoding_512, [0.7] * 512)
+        self.assertEqual(face.face_encoding_512, halfvec_round(0.7))
         # Recovered kps is freshly translated from the crop-redetect
         # fallback, no longer the stale/mismatched value.
         self.assertNotEqual(face.kps, [900.0] * 10)
@@ -1128,7 +1128,7 @@ class UpdateExistingFaceLvfaceEncodingTests(TestCase):
         with patch('lvface.embed_from_image_array', return_value=np.full(512, 0.6, dtype=np.float32)) as mock_lv:
             self.extractor.update_existing_face_to_insightface(face, new_data, img_numpy=np.zeros((100, 100, 3)))
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_b, [0.6] * 512)
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.6))
         self.assertEqual(mock_lv.call_args.kwargs.get('input_is_bgr'), False)
 
     @override_settings(LVFACE_ENCODING_ENABLED=False)
@@ -1212,7 +1212,7 @@ class BackfillLvfaceVideoEncodingsTests(TestCase):
         # from cv2/PyAV, unlike the image path's PIL-sourced RGB array).
         self.assertIs(mock_lv.call_args.kwargs.get('input_is_bgr'), True)
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_b, [0.7] * 512)
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.7))
 
     def test_video_face_with_no_decodable_frame_is_left_unencoded(self):
         face = self._make_video_face()
@@ -1288,7 +1288,7 @@ class BackfillLvfaceVideoEncodingsTests(TestCase):
                 )
         for face in faces:
             face.refresh_from_db()
-            self.assertEqual(face.face_encoding_lvface_b, [0.6] * 512)
+            self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.6))
 
 
 class BackfillLvfaceTargetedTests(TestCase):
@@ -1314,9 +1314,9 @@ class BackfillLvfaceTargetedTests(TestCase):
              patch('lvface.embed_from_image_array', return_value=np.full(512, 0.3, dtype=np.float32)):
             call_command('backfill_lvface_targeted')
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_s, [0.3] * 512)
-        self.assertEqual(face.face_encoding_lvface_b, [0.3] * 512)
-        self.assertEqual(face.face_encoding_lvface_l, [0.3] * 512)
+        self.assertEqual(face.face_encoding_lvface_s, halfvec_round(0.3))
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.3))
+        self.assertEqual(face.face_encoding_lvface_l, halfvec_round(0.3))
 
     def test_confirmed_ignore_face_gets_embedded(self):
         face = self._make_verified_face(self.ignore_person)

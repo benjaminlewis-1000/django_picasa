@@ -339,6 +339,11 @@ class RetonemapHdrVideoThumbnailsTests(TestCase):
         video = self._make_video('/videos/hdr_test/a.mp4')
         person = self._make_person('Retonemap Test Person')
         face = self._make_face(video, person, timestamp=2.0, validated=True, embedding=[0.1] * 512)
+        # face_encoding_512 is halfvec (float16) backed since the
+        # 2026-12-03 pgvector cutover (see CLAUDE.md) -- refresh so the
+        # in-memory value matches what's actually stored, rather than
+        # comparing against the unrounded literal passed to _make_face().
+        face.refresh_from_db()
 
         old_box = (face.box_left, face.box_top, face.box_right, face.box_bottom)
         old_declared_id = face.declared_name_id

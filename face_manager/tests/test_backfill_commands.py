@@ -35,7 +35,7 @@ from face_manager.verification_clustering import cluster_all_unverified_faces
 from filepopulator.models import Directory, DuplicateFile, ImageFile
 from filepopulator.scripts import create_image_file
 
-from face_manager.tests import make_face, make_person, make_image, make_preexisting_image_row, _tiny_jpeg_bytes, _embedding
+from face_manager.tests import make_face, make_person, make_image, make_preexisting_image_row, _tiny_jpeg_bytes, _embedding, halfvec_round
 
 
 @override_settings(MEDIA_ROOT="/tmp/face_manager_test_media")
@@ -712,6 +712,11 @@ class BackfillVerifiedKpsTests(TestCase):
         done_face.set_embedding('face_encoding_lvface_b', [0.9] * 512)
         done_face.set_embedding('face_encoding_lvface_l', [0.9] * 512)
         done_face.save()
+        # face_encoding_lvface_b is halfvec (float16) backed since the
+        # 2026-12-03 pgvector cutover (see CLAUDE.md) -- refresh so the
+        # captured "original" value matches what's actually stored,
+        # rather than the unrounded in-memory value from set_embedding().
+        done_face.refresh_from_db()
         original_kps = list(done_face.kps)
         original_lvface = list(done_face.face_encoding_lvface_b)
 
@@ -751,9 +756,9 @@ class BackfillVerifiedKpsTests(TestCase):
         face.refresh_from_db()
         self.assertEqual(face.kps, [v for pair in fresh_kps for v in pair])
         self.assertAlmostEqual(face.det_score, 0.9, places=4)
-        self.assertEqual(face.face_encoding_lvface_s, [0.4] * 512)
-        self.assertEqual(face.face_encoding_lvface_b, [0.4] * 512)
-        self.assertEqual(face.face_encoding_lvface_l, [0.4] * 512)
+        self.assertEqual(face.face_encoding_lvface_s, halfvec_round(0.4))
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.4))
+        self.assertEqual(face.face_encoding_lvface_l, halfvec_round(0.4))
 
     def test_gray_zone_match_accepted_when_tight_iou_and_small_face(self):
         # Same embedding direction but scaled down to land in the gray
@@ -843,7 +848,7 @@ class BackfillVerifiedKpsTests(TestCase):
         face.refresh_from_db()
         self.assertEqual(face.kps, [v for pair in fresh_kps for v in pair])
         self.assertAlmostEqual(face.det_score, 0.85, places=4)
-        self.assertEqual(face.face_encoding_lvface_b, [0.4] * 512)
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.4))
         self.assertEqual(list(face.face_encoding_512), stored)  # untouched
 
     def test_iou_override_skipped_when_ambiguous(self):
@@ -891,7 +896,7 @@ class BackfillVerifiedKpsTests(TestCase):
         face.refresh_from_db()
         self.assertIsNotNone(face.kps)
         self.assertAlmostEqual(face.det_score, 0.75, places=4)
-        self.assertEqual(face.face_encoding_lvface_b, [0.4] * 512)
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.4))
 
     def test_crop_redetect_ambiguous_leaves_face_untouched(self):
         stored = [1.0] + [0.0] * 511
@@ -960,7 +965,7 @@ class BackfillVerifiedKpsTests(TestCase):
         face.refresh_from_db()
         self.assertIsNotNone(face.kps)
         self.assertAlmostEqual(face.det_score, 0.75, places=4)
-        self.assertEqual(face.face_encoding_lvface_b, [0.4] * 512)
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.4))
         self.assertFalse(face.kps_unrecoverable)
 
     def test_crop_redetect_tried_and_marks_unrecoverable_with_no_stored_encoding(self):
@@ -1372,7 +1377,7 @@ class BackfillVerifiedKpsTests(TestCase):
         self.assertEqual(bystander_face.kps, [v for pair in [[80.0, 80.0]] * 5 for v in pair])
         # bystander has no stored face_encoding_512 to verify against -> unverified tier,
         # but still saved (kps/det_score AND lvface, per the unverified-faces-are-saved-too design)
-        self.assertEqual(bystander_face.face_encoding_lvface_b, [0.4] * 512)
+        self.assertEqual(bystander_face.face_encoding_lvface_b, halfvec_round(0.4))
 
     def test_exclude_person_ids_skips_that_persons_own_face_but_not_the_image(self):
         # An excluded person's face must never get kps/LVFace from this
@@ -1679,7 +1684,7 @@ class BackfillVerifiedKpsTests(TestCase):
             call_command('backfill_verified_kps')
 
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_b, [0.4] * 512)
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.4))
 
     def test_lvface_sizes_flag_restricts_which_sizes_are_backfilled(self):
         face = self._make_face_with_encoding([10, 10, 50, 50], [0.6] * 512)
@@ -1691,7 +1696,7 @@ class BackfillVerifiedKpsTests(TestCase):
             mock_build.return_value.get.return_value = fake_dets
             call_command('backfill_verified_kps', '--lvface-sizes=B')
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_b, [0.4] * 512)
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.4))
         self.assertIsNone(face.face_encoding_lvface_s)
         self.assertIsNone(face.face_encoding_lvface_l)
         mock_lv.assert_called_once()
@@ -1719,7 +1724,7 @@ class BackfillVerifiedKpsTests(TestCase):
             call_command('backfill_verified_kps', '--lvface-sizes=B')
 
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_b, [0.4] * 512)
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.4))
 
     def test_resuming_with_lvface_disabled_still_skips_a_fully_kps_done_face(self):
         # Companion case: with --lvface-sizes '' (empty), the check must
@@ -1758,7 +1763,7 @@ class BackfillVerifiedKpsTests(TestCase):
             mock_build.return_value.get.assert_not_called()
 
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_b, [0.4] * 512)
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.4))
 
     def test_lvface_only_path_never_touches_kps_or_det_score(self):
         # The fast path must not rewrite anything it didn't need to --
@@ -1806,9 +1811,9 @@ class BackfillVerifiedKpsTests(TestCase):
         kps_missing_face.refresh_from_db()
         lvface_only_face.refresh_from_db()
         self.assertIsNotNone(kps_missing_face.kps)
-        self.assertEqual(kps_missing_face.face_encoding_lvface_b, [0.4] * 512)
+        self.assertEqual(kps_missing_face.face_encoding_lvface_b, halfvec_round(0.4))
         self.assertEqual(lvface_only_face.kps, [220.0, 220.0] * 5)  # untouched
-        self.assertEqual(lvface_only_face.face_encoding_lvface_b, [0.4] * 512)
+        self.assertEqual(lvface_only_face.face_encoding_lvface_b, halfvec_round(0.4))
 
     def test_lvface_only_path_respects_below_collection_floor(self):
         from filepopulator.models import PhotoCollection
@@ -2163,76 +2168,8 @@ class FaceSaveThumbnailCheckTests(TestCase):
             face.save()
 
 
-class BackfillHalfvecMirrorsTests(TestCase):
-    """backfill_halfvec_mirrors -- pure copy of the already-stored
-    float32 embedding into its halfvec mirror, for rows written before
-    the dual-write migration (2026-10-30, see CLAUDE.md)."""
-
-    def setUp(self):
-        self.image = make_image()
-
-    def test_backfills_all_four_fields_on_one_face(self):
-        # Exactly representable in float16 (a power of two), so the
-        # halfvec mirror comes back bit-for-bit identical rather than
-        # needing a precision-aware comparison -- this test is about
-        # which fields get copied, not about quantization (already
-        # covered by this project's own earlier pgvector precision
-        # benchmark).
-        embedding = [0.5] * 512
-        face = make_face(
-            self.image,
-            face_encoding_512=embedding, face_encoding_lvface_b=embedding,
-            face_encoding_lvface_s=embedding, face_encoding_lvface_l=embedding,
-        )
-        call_command('backfill_halfvec_mirrors', stdout=io.StringIO())
-        face.refresh_from_db()
-        self.assertEqual(face.face_encoding_512_hv, embedding)
-        self.assertEqual(face.face_encoding_lvface_b_hv, embedding)
-        self.assertEqual(face.face_encoding_lvface_s_hv, embedding)
-        self.assertEqual(face.face_encoding_lvface_l_hv, embedding)
-
-    def test_skips_a_field_with_no_float32_value(self):
-        """A face with ONLY face_encoding_512 set shouldn't get any
-        LVFace _hv field touched -- there's nothing to copy."""
-        face = make_face(self.image, face_encoding_512=[0.25] * 512)
-        call_command('backfill_halfvec_mirrors', stdout=io.StringIO())
-        face.refresh_from_db()
-        self.assertEqual(face.face_encoding_512_hv, [0.25] * 512)
-        self.assertIsNone(face.face_encoding_lvface_b_hv)
-
-    def test_already_backfilled_face_is_left_alone(self):
-        """A face dual-written going forward (both columns already
-        populated) must not be re-touched -- the candidate query
-        requires the _hv mirror to be NULL."""
-        embedding = [0.125] * 512
-        face = make_face(self.image, face_encoding_512=embedding, face_encoding_512_hv=embedding)
-        out = io.StringIO()
-        call_command('backfill_halfvec_mirrors', stdout=out)
-        self.assertIn("Backfilled 0 candidate face(s)", out.getvalue())
-
-    def test_dry_run_does_not_save(self):
-        embedding = [0.75] * 512
-        face = make_face(self.image, face_encoding_512=embedding)
-        out = io.StringIO()
-        call_command('backfill_halfvec_mirrors', '--dry-run', stdout=out)
-        self.assertIn("Would backfill 1 candidate face(s)", out.getvalue())
-        face.refresh_from_db()
-        self.assertIsNone(face.face_encoding_512_hv)
-
-    def test_limit_restricts_candidate_count(self):
-        embedding = [0.0625] * 512
-        for _ in range(3):
-            make_face(self.image, face_encoding_512=embedding)
-        out = io.StringIO()
-        call_command('backfill_halfvec_mirrors', '--limit=1', stdout=out)
-        self.assertIn("Backfilled 1 candidate face(s)", out.getvalue())
-
-    def test_rerun_finds_nothing_left(self):
-        embedding = [0.03125] * 512
-        make_face(self.image, face_encoding_512=embedding, face_encoding_lvface_b=embedding)
-        call_command('backfill_halfvec_mirrors', stdout=io.StringIO())
-        out = io.StringIO()
-        call_command('backfill_halfvec_mirrors', stdout=out)
-        self.assertIn("Backfilled 0 candidate face(s)", out.getvalue())
-
+# BackfillHalfvecMirrorsTests removed (2026-12-03): backfill_halfvec_mirrors
+# itself was deleted as part of the pgvector cutover -- there's no longer a
+# separate _hv mirror column to backfill, see CLAUDE.md's pgvector
+# investigation.
 

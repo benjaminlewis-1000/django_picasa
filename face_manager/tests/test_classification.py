@@ -915,9 +915,7 @@ class LvfaceVetoGateTests(TestCase):
     ALSO clear a real, independently-trained second embedding space
     (LVFace-B) before being proposed -- a strict veto, fail-open (never
     fail-closed) whenever either side lacks real LVFace-B data. Also
-    covers the same-day halfvec cutover (face_encoding_512_hv/
-    face_encoding_lvface_b_hv preferred over the float32 fields) and the
-    combined-margin ranking tweak (orders already-accepted candidates by
+    covers the combined-margin ranking tweak (orders already-accepted candidates by
     insightface-margin + LVFace-margin, but the SAVED weight stays
     insightface's own raw score)."""
 
@@ -1023,10 +1021,10 @@ class LvfaceVetoGateTests(TestCase):
         called_person_id = mock_set.call_args[0][0]
         self.assertEqual(called_person_id, person.id)
 
-    def test_halfvec_only_query_and_gallery_still_classify_correctly(self):
-        # Confirms the 2026-11-10 halfvec cutover: a face/gallery with
-        # ONLY the _hv mirror populated (no float32 value at all) must
-        # still classify correctly, not just avoid crashing.
+    def test_halfvec_backed_query_and_gallery_classify_correctly(self):
+        # face_encoding_512 is halfvec-backed since the 2026-12-03
+        # pgvector cutover (see CLAUDE.md) -- confirms a face set via a
+        # plain attribute assignment still classifies correctly.
         assigner = faceAssigner()
         person = make_person("HV only candidate")
         assigner.likely_people_ids = [person.id]
@@ -1043,7 +1041,7 @@ class LvfaceVetoGateTests(TestCase):
         face = make_face(img, declared_name=blank_person)
         query = np.zeros(512)
         query[0] = 1.0
-        face.face_encoding_512_hv = query.tolist()  # hv ONLY, no float32
+        face.face_encoding_512 = query.tolist()
         face.det_score = 0.9
         face.save()
 
@@ -1379,15 +1377,9 @@ class VerificationClusterGroupTests(TestCase):
 
     def _make_unverified_face(self, person, embedding, **overrides):
         overrides.setdefault('validated', False)
-        # eligible_faces_queryset() now filters/reads via
-        # face_encoding_512_hv (see verification_clustering.py) --
-        # every real write goes through Face.set_embedding(), which sets
-        # both together, so this fixture needs to too, not just the
-        # float32 field.
         return make_face(
             self.img, declared_name=person,
-            face_encoding_512=embedding.tolist(),
-            face_encoding_512_hv=embedding.tolist(), **overrides,
+            face_encoding_512=embedding.tolist(), **overrides,
         )
 
     def test_two_tight_clusters_get_distinct_group_ids_and_singleton_stays_null(self):
@@ -1732,9 +1724,6 @@ class ReclassifyCandidatesInsightfaceTests(TestCase):
         img = make_image()
         face = make_face(img, declared_name=get_default_blank_person())
         face.poss_ident1 = person
-        # _reclassify_insightface() now filters on face_encoding_512_hv
-        # (the halfvec mirror) -- set_embedding() is the real production
-        # write path, which sets both together.
         face.set_embedding('face_encoding_512', [0.3] * 512)
         face.save()
 
