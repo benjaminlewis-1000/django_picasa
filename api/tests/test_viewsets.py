@@ -324,6 +324,80 @@ class PersonListCachingTests(FaceFixtureMixin, TransactionTestCase):
         self.assertIn("Added After Cache", names3)
 
 
+class PersonListNamesOnlyTests(ApiTestCase):
+    """?names_only=true - the sidebar's fast first pass (api/views.py,
+    added 2026-12-14). Plain ApiTestCase is fine here (unlike
+    PersonListCachingTests above) - this branch does one single-connection
+    annotate(Count()) query, not compute_live_face_counts' threaded
+    fan-out, so there's no cross-connection-visibility issue."""
+
+    def test_returns_fast_shape_only(self):
+        image = self.make_image()
+        person = Person.objects.create(person_name="Names Only Person")
+        self.make_face(image, declared_name=person)
+
+        resp = self.client.get("/api/person_list/?names_only=true")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        by_name = {p["person_name"]: p for p in json.loads(resp.content)["results"]}
+        entry = by_name["Names Only Person"]
+        self.assertEqual(set(entry.keys()), {
+            "id", "url", "person_name", "further_images_unlikely", "birth_date", "num_faces",
+        })
+        self.assertEqual(entry["num_faces"], 1)
+
+    def test_sentinels_present_even_with_zero_faces(self):
+        # The frontend locates Unassigned/.ignore by name from this same
+        # response (picasaScreen.jsx's fetchPeopleNamesOnly) - unlike
+        # ?lightweight=true, this branch must never exclude them, zero
+        # faces or not.
+        resp = self.client.get("/api/person_list/?names_only=true")
+        names = {p["person_name"] for p in json.loads(resp.content)["results"]}
+        self.assertIn(settings.BLANK_FACE_NAME, names)
+        self.assertIn(settings.SOFT_IGNORE_NAME, names)
+
+    def test_second_request_within_ttl_does_not_recompute(self):
+        import api.views as api_views_module
+
+        self.make_image()
+        # filter_people_by_user_access is only reached past the cache
+        # check (see the view's own names_only branch) - same chokepoint
+        # reasoning as PersonListCachingTests' own compute_live_face_counts
+        # wrap above, just for this branch's own query instead.
+        with mock.patch.object(
+            api_views_module, 'filter_people_by_user_access',
+            wraps=api_views_module.filter_people_by_user_access,
+        ) as wrapped:
+            resp1 = self.client.get("/api/person_list/?names_only=true")
+            resp2 = self.client.get("/api/person_list/?names_only=true")
+        self.assertEqual(resp1.content, resp2.content)
+        self.assertEqual(wrapped.call_count, 1)
+
+    def test_respects_access_scope(self):
+        from filepopulator.models import PhotoCollection
+
+        collection_a = PhotoCollection.objects.create(
+            name="Names Only Collection A", root_directory="/tmp/names_only_collection_a",
+        )
+        non_admin = User.objects.create_user(username="names_only_restricted", password="pw123456")
+        collection_a.users.add(non_admin)
+        restricted_client = APIClient()
+        restricted_client.force_authenticate(user=non_admin)
+
+        image_a = self.make_image("naming/good/1.JPG")
+        image_a.collections.set([collection_a])
+        image_b = self.make_image("naming/good/2.jpg")
+
+        shared_person, _ = Person.objects.get_or_create(person_name="Names Only Shared")
+        self.make_face(image_a, declared_name=shared_person)
+        other_person, _ = Person.objects.get_or_create(person_name="Names Only Other")
+        self.make_face(image_b, declared_name=other_person)
+
+        resp = restricted_client.get("/api/person_list/?names_only=true")
+        names = {p["person_name"] for p in json.loads(resp.content)["results"]}
+        self.assertIn("Names Only Shared", names)
+        self.assertNotIn("Names Only Other", names)
+
+
 class PersonViewSetTests(ApiTestCase):
     def test_rename_person_success(self):
         person = Person.objects.create(person_name="Old Name")

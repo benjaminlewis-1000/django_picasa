@@ -490,6 +490,51 @@ class PersonListView(APIView):
             js = {'count': len(results), 'next': None, 'previous': None, 'results': results}
             return HttpResponse(json.dumps(js), content_type='application/json')
 
+        # ?names_only=true - the sidebar's fast first pass (2026-12-14,
+        # per the user's own request to "segment people out so the list
+        # populates quickly, then we get counts as they are available").
+        # Same access-control scoping as the default view below (a
+        # non-admin still only gets their own visible-collection people
+        # by default), but skips compute_live_face_counts' 4-thread fan-out
+        # and every sentinel-only query entirely - just id/name/birth_date/
+        # further_images_unlikely plus ONE cheap joined Count(), which is
+        # all dev_facewire's picasaScreen.jsx needs to render the sidebar
+        # list, pick the initial selection, and locate the Unassigned/
+        # .ignore sentinel ids. The frontend fetches this first, renders
+        # immediately with every other count defaulted to 0, then fetches
+        # the default (full) response below in the background and swaps
+        # it in once ready - same "merge counts in later" shape as the
+        # periodic reconciliation poll already uses, no new merge logic
+        # needed on either side.
+        if params.get('names_only', '').lower() == 'true':
+            scope_ids = visible_collection_ids_for_user(request.user)
+            scope_key = 'all' if scope_ids is None else ','.join(str(i) for i in sorted(scope_ids))
+            cache_key = f'person_list:names_only:v1:{scope_key}'
+            cached_body = cache.get(cache_key)
+            if cached_body is not None:
+                return HttpResponse(cached_body, content_type='application/json')
+
+            people_qs = filter_people_by_user_access(Person.objects.all(), request.user)
+            people = (
+                people_qs
+                .annotate(num_faces=Count('face_declared'))
+                .order_by('person_name')
+                .values('id', 'person_name', 'further_images_unlikely', 'birth_date', 'num_faces')
+            )
+            domain_name = 'https://' + os.environ['API_DOMAIN'] + '/api/people'
+            results = [{
+                'id': p['id'],
+                'url': f'{domain_name}/{p["id"]}/',
+                'person_name': p['person_name'],
+                'further_images_unlikely': p['further_images_unlikely'],
+                'birth_date': p['birth_date'].isoformat() if p['birth_date'] else None,
+                'num_faces': p['num_faces'],
+            } for p in people]
+            js = {'count': len(results), 'next': None, 'previous': None, 'results': results}
+            response_body = json.dumps(js)
+            cache.set(cache_key, response_body, self.PERSON_LIST_CACHE_TTL_SECONDS)
+            return HttpResponse(response_body, content_type='application/json')
+
         # Default (no ?search=) sidebar view: a non-admin only sees
         # people with a declared face somewhere in a collection they can
         # see -- a real cross-collection person (someone who only shows
