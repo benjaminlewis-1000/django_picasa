@@ -216,6 +216,12 @@ class IgnoreReviewFlaggedUnverifiedCountTests(FaceFixtureMixin, TransactionTestC
     # needs TransactionTestCase (real commits) rather than a plain
     # TestCase's rolled-back transaction.
     def setUp(self):
+        # See api/tests/__init__.py's ApiTestCase.setUp for why this is
+        # needed now that PersonListView's default response is cached
+        # by access-scope against the real shared Redis cache.
+        from django.core.cache import cache
+        cache.clear()
+
         ensure_sentinel_people()
         self.user = User.objects.create_user(username="tester_flagged_unverified_count", password="pw123456", is_staff=True)
         self.client = APIClient()
@@ -253,6 +259,12 @@ class IgnoreReviewFlaggedCountTests(FaceFixtureMixin, TransactionTestCase):
     # count - IgnoreReviewFlaggedPartitionTests above covers the
     # non-threaded PersonParamView query the same fixture shape feeds.
     def setUp(self):
+        # See api/tests/__init__.py's ApiTestCase.setUp for why this is
+        # needed now that PersonListView's default response is cached
+        # by access-scope against the real shared Redis cache.
+        from django.core.cache import cache
+        cache.clear()
+
         ensure_sentinel_people()
         self.user = User.objects.create_user(username="tester_flagged_count", password="pw123456", is_staff=True)
         self.client = APIClient()

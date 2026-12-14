@@ -138,6 +138,18 @@ class ApiTestCase(FaceFixtureMixin, TestCase):
         ensure_sentinel_people()
 
     def setUp(self):
+        # PersonListView's default (no ?search=) response is cached by
+        # access-scope (api/views.py's PersonListView.PERSON_LIST_CACHE_TTL_SECONDS,
+        # added 2026-12-14) against the real shared Redis cache (see
+        # picasa/settings.py's CACHES comment - not test-isolated), so a
+        # cached response from an earlier test with the same scope (e.g.
+        # every other is_staff=True admin test, all sharing the 'all'
+        # scope key) would otherwise leak into this test's own
+        # assertions. Same pattern as test_media_serving.py's throttle
+        # tests, which hit the same real-shared-cache issue first.
+        from django.core.cache import cache
+        cache.clear()
+
         # is_staff=True (admin, per the 2026-12 PhotoCollection per-user
         # access-control feature) -- every test written before that
         # feature existed assumed this one shared user sees everything,

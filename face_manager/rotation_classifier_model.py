@@ -42,14 +42,17 @@ from common.open_img_oriented import open_img_oriented
 MAX_IMAGE_PIXELS = 25_000_000
 MAX_ASPECT_RATIO = 2.5
 
-NUM_CLASSES = 4  # degrees of CLOCKWISE rotation already baked into a
-                  # training example, relative to the real upright
-                  # orientation: class k means "rotate CCW by 90*k
-                  # degrees to undo it and recover upright." Matches
-                  # np.rot90(img, k)'s own convention (k applied CCW),
-                  # so build_training_example() and undo_rotation()
-                  # agree by construction, not by a separately-stated
-                  # convention that could drift out of sync.
+NUM_CLASSES = 4  # degrees of COUNTERCLOCKWISE rotation already baked
+                  # into a training example (matches np.rot90(img, k)'s
+                  # own convention -- positive k is CCW), relative to
+                  # the real upright orientation: class k means "rotate
+                  # CW by 90*k degrees to undo it and recover upright."
+                  # build_training_example() and undo_rotation_degrees()
+                  # must agree with THIS statement, not a separately-
+                  # restated one that can drift out of sync with it (see
+                  # the 2026-12-05 classes-1/3-swapped bug fixed below,
+                  # which was exactly a stale restatement drifting from
+                  # apply_synthetic_rotation's real CCW behavior).
 
 INPUT_SIZE = 224  # matches the ImageNet-pretrained backbone's expected
                    # input -- see build_model()'s own reasoning.
@@ -124,17 +127,26 @@ def decode_upright(filename, extra_rotation_degrees):
 
 
 def undo_rotation_degrees(predicted_class):
-    """The real-world correction angle (CCW degrees) a predicted class
-    implies -- e.g. if the model predicts class 1 (meaning the image
-    was rotated 90 degrees CW from upright, consistent with
+    """The real-world correction angle (CCW degrees, matching
+    rotation_geometry's own atan2/CCW-positive convention) a predicted
+    class implies -- e.g. if the model predicts class 1 (meaning the
+    image was rotated 90 degrees CCW from upright, per
     apply_synthetic_rotation's np.rot90(k=1) convention), undoing it
-    means rotating 90 degrees CCW, i.e. +90 under rotation_geometry's
-    own atan2/CCW-positive convention. Not yet consumed anywhere live
-    (this classifier isn't wired into rotation_audit.py as a real
-    signal source yet -- training/validation only, see CLAUDE.md) --
-    kept here now so the one real convention this model's output means
-    is defined in exactly one place, ready for that integration."""
-    return {0: 0.0, 1: 90.0, 2: 180.0, 3: -90.0}[predicted_class]
+    means rotating 90 degrees CW, i.e. -90 in this CCW-positive
+    convention. Class 3 (270 CCW baked in, equivalently 90 CW) needs
+    the opposite correction, +90.
+
+    Fixed 2026-12-05: classes 1 and 3 were swapped (table used to read
+    {1: 90.0, 3: -90.0}) -- the original author modeled the baked-in
+    rotation as CLOCKWISE (see the now-corrected NUM_CLASSES comment
+    above), the opposite of what apply_synthetic_rotation/np.rot90
+    actually produce, so every live 90-degree-class prediction from
+    this model (wired into face_manager.audit_image_rotation_ml's
+    Celery-beat job, writing ImageFile.proposed_rotation_degrees) was
+    landing 180 degrees away from the real correction. 180-degree
+    predictions (class 2) were unaffected, since that angle is its own
+    sign-flip. See django_picasa_dev/CLAUDE.md for the full writeup."""
+    return {0: 0.0, 1: -90.0, 2: 180.0, 3: 90.0}[predicted_class]
 
 
 def build_model(pretrained=True):

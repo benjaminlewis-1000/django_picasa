@@ -36,7 +36,9 @@ def _upright_confident_model():
 
 
 def _rotated_90_confident_model():
-    # class 1 (needs +90 undo) picked with high confidence.
+    # class 1 (needs -90 undo, per undo_rotation_degrees' corrected
+    # 2026-12-05 table -- see rotation_classifier_model.py) picked with
+    # high confidence.
     return _FixedLogitsModel([0.0, 10.0, 0.0, 0.0])
 
 
@@ -183,7 +185,7 @@ class EvaluateImageMlTests(TestCase):
             )
         self.assertEqual(outcome['outcome'], 'classified')
         self.assertTrue(outcome['significant'])
-        self.assertEqual(outcome['degrees'], 90.0)
+        self.assertEqual(outcome['degrees'], -90.0)
 
     def test_low_confidence_rotation_is_not_significant(self):
         # Real-world case this guards: the model leans toward "rotated"
@@ -214,7 +216,9 @@ class EvaluateImageMlTests(TestCase):
             )
         self.assertEqual(outcome['outcome'], 'classified')
         self.assertTrue(outcome['significant'])
-        self.assertEqual(outcome['degrees'], 90.0)
+        # Class 1 (mass 2.0) beats class 2 (mass 1.9), and undoes to
+        # -90.0 per undo_rotation_degrees' corrected 2026-12-05 table.
+        self.assertEqual(outcome['degrees'], -90.0)
 
 
 class RunRotationMlAuditTests(TestCase):
@@ -260,7 +264,7 @@ class RunRotationMlAuditTests(TestCase):
         for img in self.images:
             img.refresh_from_db()
             self.assertEqual(img.rotation_scan_state, ImageFile.RotationScanState.FLAGGED)
-            self.assertEqual(img.proposed_rotation_degrees, 90.0)
+            self.assertEqual(img.proposed_rotation_degrees, -90.0)
             self.assertEqual(img.rotation_signal_source, ImageFile.RotationSignalSource.ML_CLASSIFIER)
             self.assertEqual(img.rotation_ml_scan_hash, _rotation_ml_scan_hash())
 

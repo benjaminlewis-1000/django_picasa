@@ -8,6 +8,16 @@ class FaceManagerConfig(AppConfig):
     def ready(self):
         register(check_num_possible_identities)
 
+        # Runs in every process type (gunicorn web workers and celery
+        # workers alike) - see onnx_thread_limit.py's own docstring for
+        # the 2026-12-14 incident this fixes. Deliberately not gated on
+        # anything (e.g. "only in celery") - a web request path that
+        # ever ends up building an onnxruntime session should get the
+        # same cap, and calling this before any session exists is what
+        # makes the patch actually take effect.
+        from face_manager.onnx_thread_limit import cap_onnxruntime_threads
+        cap_onnxruntime_threads()
+
 
 def check_num_possible_identities(app_configs, **kwargs):
     # Face.NUM_POSSIBLE_IDENTITIES is the single source of truth for how

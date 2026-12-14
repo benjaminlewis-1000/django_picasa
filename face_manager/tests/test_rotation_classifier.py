@@ -134,14 +134,38 @@ class UndoRotationDegreesTests(unittest.TestCase):
     def test_mapping_is_consistent_with_apply_synthetic_rotation_convention(self):
         # apply_synthetic_rotation(img, 1) rotates the image 90 degrees
         # CCW (np.rot90's own convention) to SIMULATE "this is what a
-        # 90-degree-CW-rotated photo looks like" -- undoing that requires
-        # rotating back CW, i.e. +90 under rotation_geometry's CCW-
-        # positive atan2 convention... concretely: class 1 must map to
-        # a nonzero correction, and classes 1 and 3 must be opposite in
-        # sign (one undoes a CW rotation, the other a CCW one).
+        # 90-degree-CCW-rotated photo looks like" -- undoing that
+        # requires rotating back CW, i.e. -90 under rotation_geometry's
+        # CCW-positive atan2 convention... concretely: class 1 must map
+        # to a nonzero correction, and classes 1 and 3 must be opposite
+        # in sign (one undoes a CCW rotation, the other a CW one). This
+        # alone doesn't pin down WHICH sign goes with which class --
+        # see test_undo_actually_recovers_the_upright_image below for
+        # that (it's what actually catches the 2026-12-05 regression).
         self.assertEqual(undo_rotation_degrees(1), -undo_rotation_degrees(3))
         self.assertNotEqual(undo_rotation_degrees(1), 0.0)
         self.assertEqual(abs(undo_rotation_degrees(2)), 180.0)
+
+    def test_undo_actually_recovers_the_upright_image(self):
+        # The test above only checks classes 1/3 are opposite in sign,
+        # which a classes-1/3-swapped bug (90.0/-90.0 reversed) would
+        # still pass -- it never checks the sign is actually RIGHT.
+        # This test closes that gap by independently applying the
+        # correction (via plain np.rot90, using undo_rotation_degrees'
+        # own documented convention: CCW-positive degrees = that many
+        # *90 CCW np.rot90 steps) to a synthetically-rotated image and
+        # checking it genuinely comes back byte-identical to the
+        # original -- the real 2026-12-05 regression (class 1 mapped
+        # to +90 instead of -90) fails this for k=1 and k=3.
+        original = _asymmetric_image()
+        for k in range(NUM_CLASSES):
+            rotated = apply_synthetic_rotation(original, k)
+            undo_steps = int(round(undo_rotation_degrees(k) / 90.0))
+            recovered = np.rot90(rotated, k=undo_steps)
+            np.testing.assert_array_equal(
+                recovered, original,
+                err_msg=f"undo_rotation_degrees({k}) did not recover the upright image"
+            )
 
 
 def _fake_image_row(path, width, height):
