@@ -5,6 +5,7 @@
 from django.conf import settings
 from django.contrib.auth import logout as django_logout
 from django.contrib.auth.models import User, Group
+from django.core.cache import cache
 from django.core.files.base import ContentFile
 from django.core.paginator import Paginator
 from django.db import connections
@@ -448,6 +449,22 @@ class PersonViewSet(viewsets.GenericViewSet):
 
 class PersonListView(APIView):
     permission_classes = (IsAuthenticated,)
+
+    # Real incident, 2026-12-14 (see django_picasa's CLAUDE.md): this
+    # view's default (no ?search=) branch does a 4-thread DB fan-out
+    # (compute_live_face_counts, below) that's a genuine win under
+    # normal load but became a real amplifier during a host-wide CPU
+    # contention burst (heavy face/video celery tasks oversubscribing
+    # every core) - each request, including the frontend's own retries
+    # while a previous call was timing out, piled 4 more real threads
+    # onto an already-saturated host, extending the outage. Short TTL is
+    # safe: the frontend never re-fetches this after an action, it
+    # applies count deltas client-side instead (gallery.jsx's
+    # buildCountDeltas - see dev_facewire's CLAUDE.md "Sidebar counts
+    # reflect the active media filter, live" section), so a ~25s-stale
+    # baseline is invisible in practice.
+    PERSON_LIST_CACHE_TTL_SECONDS = 25
+
     def get(self, request, *args, **kwargs):
         params = self.request.query_params
 
@@ -483,6 +500,21 @@ class PersonListView(APIView):
         # identity assignment is allowed on purpose, see
         # api.collection_access.filter_people_by_user_access).
         search_term = params.get('search', '').strip() or None
+
+        # Not cached: an interactive, lower-frequency path where
+        # staleness would look like "can't find someone I just assigned
+        # a face to." Cache key is per access-scope (distinct from
+        # per-user) so every admin, or every non-admin sharing the same
+        # visible-collection set, shares one cached response.
+        cache_key = None
+        if search_term is None:
+            scope_ids = visible_collection_ids_for_user(request.user)
+            scope_key = 'all' if scope_ids is None else ','.join(str(i) for i in sorted(scope_ids))
+            cache_key = f'person_list:v1:{scope_key}'
+            cached_body = cache.get(cache_key)
+            if cached_body is not None:
+                return HttpResponse(cached_body, content_type='application/json')
+
         people_qs = filter_people_by_user_access(Person.objects.all(), request.user, search=search_term)
         if search_term:
             people_qs = people_qs.filter(person_name__icontains=search_term)
@@ -658,8 +690,11 @@ class PersonListView(APIView):
 
         js = {'count': num_people, 'next': None, 'previous': None, 'results': result_list,}
 
-        return HttpResponse(json.dumps(js), content_type='application/json')
-    
+        response_body = json.dumps(js)
+        if cache_key is not None:
+            cache.set(cache_key, response_body, self.PERSON_LIST_CACHE_TTL_SECONDS)
+        return HttpResponse(response_body, content_type='application/json')
+
 class FolderListView(APIView):
     permission_classes = (IsAuthenticated,) 
     def get(self, request, *args, **kwargs):

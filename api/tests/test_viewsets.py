@@ -180,6 +180,12 @@ class CollectionAccessControlSidebarTests(FaceFixtureMixin, TransactionTestCase)
     collection-access-control feature."""
 
     def setUp(self):
+        # See api/tests/__init__.py's ApiTestCase.setUp for why this is
+        # needed now that PersonListView's default response is cached
+        # by access-scope against the real shared Redis cache.
+        from django.core.cache import cache
+        cache.clear()
+
         ensure_sentinel_people()
         from filepopulator.models import PhotoCollection
 
@@ -236,6 +242,65 @@ class CollectionAccessControlSidebarTests(FaceFixtureMixin, TransactionTestCase)
         resp = self.admin_client.get("/api/person_list/")
         names = {p["person_name"] for p in json.loads(resp.content)["results"]}
         self.assertIn("Admin Sees Everyone", names)
+
+
+class PersonListCachingTests(ApiTestCase):
+    """PersonListView's default (no ?search=) response is cached per
+    access-scope (api/views.py, added 2026-12-14) - see that view's own
+    comment for the real incident this fixes: compute_live_face_counts'
+    4-thread fan-out, a genuine win under normal load, became a real
+    amplifier during a host CPU-contention burst. These tests cover the
+    caching mechanism itself, not the counts (already covered
+    elsewhere)."""
+
+    def test_second_request_within_ttl_does_not_recompute(self):
+        import api.views as api_views_module
+
+        self.make_image()
+        with mock.patch.object(
+            api_views_module, 'compute_live_face_counts',
+            wraps=api_views_module.compute_live_face_counts,
+        ) as wrapped:
+            resp1 = self.client.get("/api/person_list/")
+            resp2 = self.client.get("/api/person_list/")
+        self.assertEqual(resp1.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp1.content, resp2.content)
+        self.assertEqual(wrapped.call_count, 1)
+
+    def test_search_requests_are_never_cached(self):
+        import api.views as api_views_module
+
+        self.make_image()
+        with mock.patch.object(
+            api_views_module, 'compute_live_face_counts',
+            wraps=api_views_module.compute_live_face_counts,
+        ) as wrapped:
+            self.client.get("/api/person_list/?search=x")
+            self.client.get("/api/person_list/?search=x")
+        self.assertEqual(wrapped.call_count, 2)
+
+    def test_cached_response_still_reflects_a_person_added_after_ttl_expiry(self):
+        from django.core.cache import cache
+
+        resp1 = self.client.get("/api/person_list/")
+        names1 = {p["person_name"] for p in json.loads(resp1.content)["results"]}
+        self.assertNotIn("Added After Cache", names1)
+
+        image = self.make_image()
+        Person.objects.get_or_create(person_name="Added After Cache")
+        self.make_face(image, declared_name=Person.objects.get(person_name="Added After Cache"))
+
+        # Still within TTL - must still be the stale cached body, not a
+        # fresh recompute, or the whole point of caching is defeated.
+        resp2 = self.client.get("/api/person_list/")
+        names2 = {p["person_name"] for p in json.loads(resp2.content)["results"]}
+        self.assertNotIn("Added After Cache", names2)
+
+        # Simulate TTL expiry rather than sleeping real seconds.
+        cache.clear()
+        resp3 = self.client.get("/api/person_list/")
+        names3 = {p["person_name"] for p in json.loads(resp3.content)["results"]}
+        self.assertIn("Added After Cache", names3)
 
 
 class PersonViewSetTests(ApiTestCase):
