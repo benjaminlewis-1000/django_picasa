@@ -244,14 +244,35 @@ class CollectionAccessControlSidebarTests(FaceFixtureMixin, TransactionTestCase)
         self.assertIn("Admin Sees Everyone", names)
 
 
-class PersonListCachingTests(ApiTestCase):
+class PersonListCachingTests(FaceFixtureMixin, TransactionTestCase):
     """PersonListView's default (no ?search=) response is cached per
     access-scope (api/views.py, added 2026-12-14) - see that view's own
     comment for the real incident this fixes: compute_live_face_counts'
     4-thread fan-out, a genuine win under normal load, became a real
     amplifier during a host CPU-contention burst. These tests cover the
     caching mechanism itself, not the counts (already covered
-    elsewhere)."""
+    elsewhere).
+
+    TransactionTestCase, not ApiTestCase/TestCase - compute_live_face_counts
+    farms work out to worker threads on separate DB connections (same
+    reasoning as CollectionAccessControlSidebarTests/
+    IgnoreReviewFlaggedCountTests above/elsewhere in this file): a plain
+    TestCase's rolled-back-at-teardown transaction is only visible on
+    the connection that opened it, so a person created under a regular
+    TestCase is invisible to those worker threads' own connections -
+    confirmed the hard way, this exact test originally written against
+    ApiTestCase hit a real KeyError in PersonListView.get() because
+    compute_live_face_counts' threads silently couldn't see it."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        ensure_sentinel_people()
+        self.user = User.objects.create_user(
+            username="person_list_caching_tester", password="pw123456", is_staff=True,
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
 
     def test_second_request_within_ttl_does_not_recompute(self):
         import api.views as api_views_module

@@ -14,6 +14,7 @@ from celery.schedules import crontab
 from datetime import timedelta, datetime
 import logging
 import os
+import sys
 import random
 import re
 import string
@@ -570,6 +571,27 @@ CACHES = {
         },
     },
 }
+
+# Real incident, 2026-12-14: PersonListView's new per-access-scope
+# caching (api/views.py) is backed by the real Redis instance above, not
+# a test-isolated one -- fine for a single test process (cache.clear()
+# in the relevant setUp methods handles that, same pattern as
+# test_media_serving.py's throttle tests), but `manage.py test
+# --parallel` runs several worker PROCESSES, each with its own isolated
+# test database but all sharing this ONE Redis instance. Two workers'
+# admin-scope ('all') requests collide on the same cache key despite
+# having completely different fixture data in their own separate
+# databases -- one worker's request can silently return another
+# worker's cached response. Swapping to LocMemCache under `manage.py
+# test` gives each worker PROCESS its own isolated in-memory cache,
+# matching the database's own per-worker isolation, with no further
+# cross-process accommodation needed anywhere else.
+if 'test' in sys.argv[:2]:
+    CACHES = {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+        },
+    }
 
 
 # Internationalization
