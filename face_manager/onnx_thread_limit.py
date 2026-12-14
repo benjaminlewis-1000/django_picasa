@@ -19,10 +19,24 @@ just real inference work.
 
 This process-level parallelism (many concurrent celery tasks/processes)
 was already the intended source of throughput here, not per-session
-multithreading, so there's no real throughput given up by making each
-individual session single-threaded - see train_rotation_classifier.py's
-own torch.set_num_threads(options['threads']) for the same reasoning
+multithreading - see train_rotation_classifier.py's own
+torch.set_num_threads(options['threads']) for the same reasoning
 already applied to the one non-onnxruntime model in this codebase.
+
+Tuned 1 -> 4 threads/session the same day, after the user noticed (and
+asked to directly measure, not just assume) that face_extraction's own
+per-image throughput measurably dropped under the 1-thread cap (~5.1s/
+image before this whole fix vs ~8.6s/image under the 1-thread cap, a
+rough same-day log-timestamp comparison, not a controlled benchmark) -
+a single inference call no longer gets to spread across many cores for
+itself. 4 is a deliberate middle ground: enough for a session's own
+matmuls to use real intra-op parallelism without reapproaching the
+original disaster (4 threads/session x a handful of realistically-
+concurrent heavy tasks x ~2 sessions/task is tens of threads wanting
+28 cores, not the original hundreds). Revisit with the same
+before/after log-rate comparison (grep "Found [0-9]+ faces in image"
+over a fixed window) if this number is ever changed again - don't
+assume either direction without measuring.
 
 insightface's model_zoo hardcodes sess_options=None when building its
 own sessions (see FaceExtractor._build_detector's own comment on why
@@ -41,14 +55,17 @@ _patch_lock = threading.Lock()
 _patched = False
 
 
-def cap_onnxruntime_threads(intra_op_threads=1, inter_op_threads=1):
+def cap_onnxruntime_threads(intra_op_threads=4, inter_op_threads=1):
     """Idempotent, safe to call from every process type (gunicorn web
     workers and celery workers alike - see face_manager/apps.py's
     ready(), which calls this unconditionally on Django startup).
-    Session-level threading is capped to 1 (no extra thread pool, no
-    spinning) since this codebase already gets its real parallelism from
-    running many celery worker processes concurrently, not from each
-    individual model call using multiple threads."""
+    Session-level threading is capped (spinning disabled regardless of
+    the thread count - see the module docstring's 2026-12-14 tuning
+    note) since this codebase already gets most of its real parallelism
+    from running many celery worker processes concurrently, not from
+    each individual model call using many threads - 4 leaves each
+    session some real intra-op parallelism without reapproaching the
+    original full-core-per-session oversubscription."""
     global _patched
     with _patch_lock:
         if _patched:
