@@ -324,6 +324,101 @@ class PersonListCachingTests(FaceFixtureMixin, TransactionTestCase):
         self.assertIn("Added After Cache", names3)
 
 
+class PersonListPaginationTests(FaceFixtureMixin, TransactionTestCase):
+    """Default (no ?search=) branch's real pagination (api/views.py,
+    added 2026-12-14, per the user's own request to see sidebar counts
+    incrementally rather than one all-at-once fetch). TransactionTestCase
+    for the same compute_live_face_counts cross-connection-visibility
+    reason as PersonListCachingTests above."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        ensure_sentinel_people()
+        self.user = User.objects.create_user(
+            username="person_list_pagination_tester", password="pw123456", is_staff=True,
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+
+    def _make_named_person(self, name):
+        image = self.make_image()
+        person = Person.objects.create(person_name=name)
+        self.make_face(image, declared_name=person)
+        return person
+
+    def test_page_respects_limit_and_reports_next(self):
+        baseline = json.loads(self.client.get("/api/person_list/?limit=1000&offset=0").content)["count"]
+
+        self._make_named_person("Alice Pagination")
+        self._make_named_person("Bob Pagination")
+        self._make_named_person("Carol Pagination")
+
+        resp = self.client.get("/api/person_list/?limit=2&offset=0")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        data = json.loads(resp.content)
+        self.assertEqual(len(data["results"]), 2)
+        self.assertTrue(data["next"])
+        self.assertEqual(data["count"], baseline + 3)
+
+    def test_last_page_has_no_next(self):
+        self._make_named_person("Dave Pagination")
+        self._make_named_person("Erin Pagination")
+
+        resp = self.client.get("/api/person_list/?limit=10&offset=0")
+        data = json.loads(resp.content)
+        self.assertIsNone(data["next"])
+        self.assertEqual(len(data["results"]), data["count"])
+
+    def test_sentinels_sort_after_every_real_person(self):
+        # Unassigned/.ignore are the two biggest galleries in the app -
+        # they're deliberately sorted into the LAST page(s) so the
+        # frontend's page-by-page merge (picasaScreen.jsx's
+        # fetchPeopleList) shows people with something to review first.
+        self._make_named_person("Zed Pagination")
+        self._make_named_person("Aaron Pagination")
+
+        resp = self.client.get("/api/person_list/?limit=100&offset=0")
+        names = [p["person_name"] for p in json.loads(resp.content)["results"]]
+        sentinel_indices = [i for i, n in enumerate(names) if n in (settings.BLANK_FACE_NAME, settings.SOFT_IGNORE_NAME)]
+        real_indices = [i for i, n in enumerate(names) if n not in (settings.BLANK_FACE_NAME, settings.SOFT_IGNORE_NAME)]
+        self.assertTrue(real_indices)
+        self.assertTrue(sentinel_indices)
+        self.assertGreater(min(sentinel_indices), max(real_indices))
+
+    def test_pages_cover_every_person_exactly_once(self):
+        for i in range(5):
+            self._make_named_person(f"Page Person {i}")
+
+        seen_ids = []
+        offset = 0
+        limit = 3
+        data = None
+        while True:
+            resp = self.client.get(f"/api/person_list/?limit={limit}&offset={offset}")
+            data = json.loads(resp.content)
+            seen_ids.extend(p["id"] for p in data["results"])
+            if not data["next"]:
+                break
+            offset += limit
+
+        self.assertEqual(len(seen_ids), len(set(seen_ids)))
+        self.assertEqual(len(seen_ids), data["count"])
+
+    def test_each_page_cached_independently(self):
+        import api.views as api_views_module
+        self._make_named_person("Cache Page Person")
+
+        with mock.patch.object(
+            api_views_module, 'compute_live_face_counts',
+            wraps=api_views_module.compute_live_face_counts,
+        ) as wrapped:
+            self.client.get("/api/person_list/?limit=1&offset=0")
+            self.client.get("/api/person_list/?limit=1&offset=0")
+            self.client.get("/api/person_list/?limit=1&offset=1")
+        self.assertEqual(wrapped.call_count, 2)
+
+
 class PersonListNamesOnlyTests(ApiTestCase):
     """?names_only=true - the sidebar's fast first pass (api/views.py,
     added 2026-12-14). Plain ApiTestCase is fine here (unlike

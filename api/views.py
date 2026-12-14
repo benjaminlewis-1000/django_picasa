@@ -9,8 +9,12 @@ from django.core.cache import cache
 from django.core.files.base import ContentFile
 from django.core.paginator import Paginator
 from django.db import connections
+from django.db.models import Case
 from django.db.models import Count
+from django.db.models import IntegerField
 from django.db.models import Q
+from django.db.models import Value
+from django.db.models import When
 from django.http import HttpResponse, Http404, FileResponse
 from django.shortcuts import render
 from django.shortcuts import render
@@ -465,6 +469,16 @@ class PersonListView(APIView):
     # baseline is invisible in practice.
     PERSON_LIST_CACHE_TTL_SECONDS = 25
 
+    # Default (no ?search=) branch's page size, 2026-12-14 - per the
+    # user's own request to get real counts incrementally instead of one
+    # big all-at-once fetch. Picked as a middle ground between request
+    # count (915 people / 50 = ~18 requests, 5 concurrent per
+    # dev_facewire's PAGINATION_CONCURRENCY - a handful of round trips)
+    # and per-request latency (computing live counts for 50 people via
+    # compute_live_face_counts is a small fraction of the ~0.2-1s the
+    # full-table version benchmarked at).
+    DEFAULT_PAGE_SIZE = 50
+
     def get(self, request, *args, **kwargs):
         params = self.request.query_params
 
@@ -546,16 +560,37 @@ class PersonListView(APIView):
         # api.collection_access.filter_people_by_user_access).
         search_term = params.get('search', '').strip() or None
 
-        # Not cached: an interactive, lower-frequency path where
-        # staleness would look like "can't find someone I just assigned
-        # a face to." Cache key is per access-scope (distinct from
-        # per-user) so every admin, or every non-admin sharing the same
-        # visible-collection set, shares one cached response.
+        # Real pagination (2026-12-14, per the user's own request to get
+        # counts incrementally rather than one all-at-once fetch) only
+        # applies to this default branch - search results are already a
+        # small, name-filtered set (mutableSelect.jsx's own person-search
+        # doesn't even call this branch - it filters an already-fetched
+        # list client-side), so there's no "huge list" problem to solve
+        # there.
+        limit = None
+        offset = 0
+        if search_term is None:
+            try:
+                limit = int(params.get('limit', self.DEFAULT_PAGE_SIZE))
+            except (TypeError, ValueError):
+                limit = self.DEFAULT_PAGE_SIZE
+            try:
+                offset = int(params.get('offset', 0))
+            except (TypeError, ValueError):
+                offset = 0
+            limit = max(1, limit)
+            offset = max(0, offset)
+
+        # Cache key now includes limit/offset for the paginated default
+        # branch - each page is its own cached entry, so dev_facewire's
+        # PAGINATION_CONCURRENCY=5 fan-out across pages doesn't thrash a
+        # single shared key, and one already-cached page doesn't force
+        # every other page to recompute too.
         cache_key = None
         if search_term is None:
             scope_ids = visible_collection_ids_for_user(request.user)
             scope_key = 'all' if scope_ids is None else ','.join(str(i) for i in sorted(scope_ids))
-            cache_key = f'person_list:v1:{scope_key}'
+            cache_key = f'person_list:v1:{scope_key}:{offset}:{limit}'
             cached_body = cache.get(cache_key)
             if cached_body is not None:
                 return HttpResponse(cached_body, content_type='application/json')
@@ -563,7 +598,27 @@ class PersonListView(APIView):
         people_qs = filter_people_by_user_access(Person.objects.all(), request.user, search=search_term)
         if search_term:
             people_qs = people_qs.filter(person_name__icontains=search_term)
-        all_people = list(people_qs)
+
+        if search_term is None:
+            # Unassigned/.ignore deliberately sort after every real person
+            # (2026-12-14) - they're the two biggest galleries in the app,
+            # so their own count computation tends to be the slowest part
+            # of any one page; this way they land in the LAST page(s)
+            # instead of mixed in early, and whoever actually has
+            # something to review shows up in the sidebar first.
+            people_qs = people_qs.annotate(
+                _sidebar_sort_priority=Case(
+                    When(person_name__in=[settings.BLANK_FACE_NAME, settings.SOFT_IGNORE_NAME], then=Value(1)),
+                    default=Value(0),
+                    output_field=IntegerField(),
+                )
+            ).order_by('_sidebar_sort_priority', 'person_name')
+            total_people = people_qs.count()
+            all_people = list(people_qs[offset:offset + limit])
+        else:
+            all_people = list(people_qs)
+            total_people = len(all_people)
+
         num_people = len(all_people)
         domain_name = 'https://' + os.environ['API_DOMAIN'] + '/api/people'
 
@@ -733,7 +788,20 @@ class PersonListView(APIView):
 
             result_list.append(p_dict)
 
-        js = {'count': num_people, 'next': None, 'previous': None, 'results': result_list,}
+        if search_term is None:
+            # dev_facewire's compile_api_list only checks `next` for
+            # truthiness and builds subsequent limit/offset URLs itself
+            # from `count`/the page size it actually got back - a real
+            # URL string isn't needed here, just a truthy/falsy marker.
+            has_more = (offset + num_people) < total_people
+            js = {
+                'count': total_people,
+                'next': 'true' if has_more else None,
+                'previous': 'true' if offset > 0 else None,
+                'results': result_list,
+            }
+        else:
+            js = {'count': total_people, 'next': None, 'previous': None, 'results': result_list}
 
         response_body = json.dumps(js)
         if cache_key is not None:
