@@ -476,7 +476,11 @@ def _apply_metro_adjudication(cache_entry):
     )
     if adjudication is None:
         return
-    if adjudication.override_metro_name:
+    if adjudication.use_locality_as_metro:
+        cache_entry.nearest_metro_name = cache_entry.locality
+        cache_entry.nearest_metro_distance_km = 0.0
+        cache_entry.metro_override = True
+    elif adjudication.override_metro_name:
         cache_entry.nearest_metro_name = adjudication.override_metro_name
         if adjudication.override_metro_lat is not None and adjudication.override_metro_lon is not None:
             cache_entry.nearest_metro_distance_km = _haversine_km(
@@ -534,8 +538,18 @@ def reconcile_metro_adjudications():
             continue
 
         metro_name, is_override = next(iter(signatures))
+        # A validated group whose metro name already equals its own
+        # locality is "use locality as metro" in effect, whether it got
+        # there via the dedicated action or an old-style correction that
+        # happened to type in the same name as the locality - treat it the
+        # same way going forward (use_locality_as_metro=True) rather than
+        # freezing it as a fixed override name: saves a pointless
+        # Nominatim/gazetteer re-resolution below, and distance for this
+        # mode is always 0 by definition, never a haversine computed
+        # against some other reference point.
+        use_locality = is_override and metro_name == locality
         override_lat = override_lon = None
-        if is_override:
+        if is_override and not use_locality:
             sample = validated_rows[0]
             resolved = resolve_correction(metro_name, sample['lat'], sample['lon'])
             if resolved is not None:
@@ -550,7 +564,8 @@ def reconcile_metro_adjudications():
         _, was_created = MetroAdjudication.objects.update_or_create(
             locality=locality, country=country,
             defaults={
-                'override_metro_name': metro_name if is_override else None,
+                'use_locality_as_metro': use_locality,
+                'override_metro_name': metro_name if (is_override and not use_locality) else None,
                 'override_metro_lat': override_lat,
                 'override_metro_lon': override_lon,
             },

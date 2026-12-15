@@ -170,9 +170,9 @@ class GeocodeReviewActionView(APIView):
         metro_name = data.get('metro_name')
         action = data.get('action')
 
-        if action not in ('validate', 'correct'):
+        if action not in ('validate', 'correct', 'use_locality'):
             return HttpResponse(
-                json.dumps({'success': False, 'error': "action must be 'validate' or 'correct'"}),
+                json.dumps({'success': False, 'error': "action must be 'validate', 'correct', or 'use_locality'"}),
                 content_type='application/json', status=400,
             )
 
@@ -196,9 +196,52 @@ class GeocodeReviewActionView(APIView):
             # clears any stale override.
             MetroAdjudication.objects.update_or_create(
                 locality=locality, country=country,
-                defaults={'override_metro_name': None, 'override_metro_lat': None, 'override_metro_lon': None},
+                defaults={
+                    'use_locality_as_metro': False,
+                    'override_metro_name': None, 'override_metro_lat': None, 'override_metro_lon': None,
+                },
             )
             return HttpResponse(json.dumps({'success': True}), content_type='application/json')
+
+        if action == 'use_locality':
+            # "Just use the precise reverse-geocoded locality itself as
+            # the metro" (per the user's own request, 2026-12-15) - e.g.
+            # locality "Bothell" with the algorithm proposing metro
+            # "Seattle": lets a reviewer say "no, just Bothell" instead of
+            # either accepting Seattle or typing in a specific
+            # replacement. Only makes sense when there IS a precise
+            # locality to fall back to - a failed/approximate reverse-geocode
+            # has nothing more precise to offer than the metro guess itself.
+            if not locality:
+                return HttpResponse(
+                    json.dumps({'success': False, 'error': 'No precise locality known for this group to fall back to.'}),
+                    content_type='application/json', status=400,
+                )
+
+            for row in rows:
+                row.nearest_metro_name = locality
+                row.nearest_metro_distance_km = 0.0
+                row.metro_validated = True
+                row.metro_override = True
+                row.save(update_fields=[
+                    'nearest_metro_name', 'nearest_metro_distance_km', 'metro_validated', 'metro_override',
+                ])
+
+            # use_locality_as_metro=True rather than
+            # override_metro_name=locality - the distance here is always 0
+            # by definition (the metro IS the coordinate's own precise
+            # place), never a haversine computed against some other
+            # reference point, so there's no lat/lon to resolve or cache.
+            MetroAdjudication.objects.update_or_create(
+                locality=locality, country=country,
+                defaults={
+                    'use_locality_as_metro': True,
+                    'override_metro_name': None, 'override_metro_lat': None, 'override_metro_lon': None,
+                },
+            )
+            return HttpResponse(json.dumps({
+                'success': True, 'metro_name': locality, 'metro_state': None, 'metro_distance_km': 0.0,
+            }), content_type='application/json')
 
         # action == 'correct'
         corrected_name = (data.get('metro_name_correction') or '').strip()
@@ -259,6 +302,7 @@ class GeocodeReviewActionView(APIView):
         MetroAdjudication.objects.update_or_create(
             locality=locality, country=country,
             defaults={
+                'use_locality_as_metro': False,
                 'override_metro_name': resolved['name'],
                 'override_metro_lat': resolved['lat'],
                 'override_metro_lon': resolved['lon'],

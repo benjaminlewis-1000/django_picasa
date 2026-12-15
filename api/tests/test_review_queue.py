@@ -634,6 +634,55 @@ class GeocodeReviewTests(ApiTestCase):
         self.assertIsNone(adjudication.override_metro_lat)
         self.assertIsNone(adjudication.override_metro_lon)
 
+    def test_use_locality_sets_metro_name_to_locality_with_zero_distance(self):
+        # Per the user's own request, 2026-12-15: "just use the precise
+        # city as it's been encoded" instead of either accepting the
+        # algorithm's nearest-metro guess or typing in a third place.
+        resp = self.client.patch(
+            '/api/geocode_review/action/', self._pisa_group_payload(action='use_locality'),
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        data = json.loads(resp.content)
+        self.assertEqual(data['metro_name'], 'Pisa')
+        self.assertEqual(data['metro_distance_km'], 0.0)
+
+        self.pisa_1.refresh_from_db()
+        self.pisa_2.refresh_from_db()
+        for row in (self.pisa_1, self.pisa_2):
+            self.assertEqual(row.nearest_metro_name, 'Pisa')
+            self.assertEqual(row.nearest_metro_distance_km, 0.0)
+            self.assertTrue(row.metro_validated)
+            self.assertTrue(row.metro_override)
+
+        # Unrelated Collesalvetti/Livorno group must be untouched - same
+        # "no name-only grouping" guarantee correct() already has.
+        self.other_livorno_area.refresh_from_db()
+        self.assertEqual(self.other_livorno_area.nearest_metro_name, 'Livorno')
+
+    def test_use_locality_persists_adjudication_for_future_inheritance(self):
+        resp = self.client.patch(
+            '/api/geocode_review/action/', self._pisa_group_payload(action='use_locality'),
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+        adjudication = MetroAdjudication.objects.get(locality='Pisa', country='Italy')
+        self.assertTrue(adjudication.use_locality_as_metro)
+        self.assertIsNone(adjudication.override_metro_name)
+
+    def test_use_locality_rejected_when_locality_is_unknown(self):
+        GeocodeCache.objects.create(
+            lat=10.0, lon=10.0, locality=None, country=None,
+            nearest_metro_name='Nowhereville', nearest_metro_distance_km=5.0,
+        )
+        resp = self.client.patch(
+            '/api/geocode_review/action/',
+            {'locality': None, 'country': None, 'metro_name': 'Nowhereville', 'action': 'use_locality'},
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
 
 def _sha256_hex(data):
     return hashlib.sha256(data).hexdigest()
