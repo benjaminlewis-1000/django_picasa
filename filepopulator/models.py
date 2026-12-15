@@ -714,6 +714,56 @@ class GeocodeCache(models.Model):
         return f"GeocodeCache({self.lat}, {self.lon}) -> {self.display_name}"
 
 
+class MetroAdjudication(models.Model):
+    """Persisted human decision for a (locality, country) pair - the actual
+    fix for the "Beavercreek" bug (2026-12-15): previously, a human review
+    decision only ever lived on the individual GeocodeCache rows that
+    existed at the moment of review (see GeocodeCache.metro_validated's own
+    comment). New coordinates in an already-reviewed locality (new photos
+    from the same place) got their own brand-new rows, defaulting to
+    unvalidated - with nothing to inherit the earlier decision from, a
+    locality with 22k validated rows and 2.2k new ones looked like a fresh,
+    unreviewed place again the moment those new rows existed. GeocodeCache's
+    own `metro_validated`/`metro_override` fields are left in place (still
+    the source of truth for what's currently stamped on each row - the
+    slideshow and the review list both still just read those directly) -
+    this table exists purely so a *new* row can be stamped immediately at
+    creation time (see geocode.py's run_geocoding_backfill/
+    _apply_metro_adjudication) instead of defaulting to unreviewed.
+
+    Deliberately keyed on locality/country, NOT on nearest_metro_name -
+    locality is the one part of a GeocodeCache row a correction never
+    rewrites (nearest_metro_name gets overwritten in place when correcting
+    to a different metro), so it's the only stable, long-term-safe key for
+    "this is the same place being reviewed again".
+    """
+    locality = models.CharField(max_length=256, null=True, blank=True)
+    country = models.CharField(max_length=256, null=True, blank=True)
+    # Null = validated as whatever find_nearest_metro() already produces for
+    # this locality (no override). Non-null = always use this name instead,
+    # regardless of what the offline algorithm guesses for a given
+    # coordinate within the locality - e.g. Pisa -> Florence regardless of
+    # Florence not being the nearest-by-radius-band pick.
+    override_metro_name = models.CharField(max_length=256, null=True, blank=True)
+    # The override place's own coordinates, captured once at correction
+    # time (GeocodeReviewActionView already resolves these via
+    # _resolve_correction) so a later new coordinate in this locality can
+    # get a real haversine distance to the override place without
+    # re-resolving the name (gazetteer lookup or a fresh Nominatim call)
+    # every single time. Unused when override_metro_name is null.
+    override_metro_lat = models.FloatField(null=True, blank=True)
+    override_metro_lon = models.FloatField(null=True, blank=True)
+    adjudicated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['locality', 'country'], name='unique_metro_adjudication_locality_country')
+        ]
+
+    def __str__(self):
+        return f"MetroAdjudication({self.locality}, {self.country}) -> {self.override_metro_name or 'validated as-is'}"
+
+
 # Lots ripped from https://github.com/hooram/ownphotos/blob/dev/api/models.py
 class ImageFile(models.Model):
 
