@@ -15,8 +15,8 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 from django.http import HttpResponse
 
-from filepopulator.geocode import _haversine_km, resolve_named_place, search_major_places
-from filepopulator.models import GeocodeCache
+from filepopulator.geocode import _haversine_km, resolve_correction, search_major_places
+from filepopulator.models import GeocodeCache, MetroAdjudication
 
 
 # GeocodeCache is keyed per-coordinate (rounded to ~11m - see its own
@@ -85,12 +85,26 @@ def _build_review_groups():
                 'metro_distance_km': row['nearest_metro_distance_km'],
                 'lat': row['lat'],
                 'lon': row['lon'],
-                'metro_validated': row['metro_validated'],
+                # Tentative - downgraded below the moment ANY row in this
+                # group isn't validated. Fixed 2026-12-15: this used to
+                # just be the first-encountered row's own flag, which made
+                # a group's displayed validated status arbitrary (depended
+                # on DB scan order, which Postgres gives zero guarantee for
+                # without an ORDER BY) the moment a group had a mix of
+                # validated and unvalidated rows - exactly the shape a
+                # newly-arrived, not-yet-reviewed photo in an
+                # already-validated locality produces. See CLAUDE.md's
+                # "Beavercreek" writeup.
+                'metro_validated': True,
                 'metro_override': row['metro_override'],
                 'num_coords': 0,
                 'num_images': image_counts.get(key, 0) + video_counts.get(key, 0),
             }
-        groups[key]['num_coords'] += 1
+        group = groups[key]
+        if not row['metro_validated']:
+            group['metro_validated'] = False
+        group['metro_override'] = group['metro_override'] or row['metro_override']
+        group['num_coords'] += 1
 
     # Sort key, in priority order: validated sinks to the bottom; within
     # "not yet validated", a row with no precise locality at all (a
@@ -173,6 +187,17 @@ class GeocodeReviewActionView(APIView):
             for row in rows:
                 row.metro_validated = True
                 row.save(update_fields=['metro_validated'])
+            # Persisted separately from the per-row stamp above - this is
+            # what lets a brand-new coordinate landing in this same
+            # locality later inherit "already reviewed, trust the
+            # algorithm's pick" instead of showing up unreviewed again
+            # (see geocode.py's _apply_metro_adjudication). Upsert: a
+            # locality previously corrected and now re-validated as-is
+            # clears any stale override.
+            MetroAdjudication.objects.update_or_create(
+                locality=locality, country=country,
+                defaults={'override_metro_name': None, 'override_metro_lat': None, 'override_metro_lon': None},
+            )
             return HttpResponse(json.dumps({'success': True}), content_type='application/json')
 
         # action == 'correct'
@@ -184,7 +209,7 @@ class GeocodeReviewActionView(APIView):
             )
 
         try:
-            resolved = _resolve_correction(corrected_name, rows[0].lat, rows[0].lon)
+            resolved = resolve_correction(corrected_name, rows[0].lat, rows[0].lon)
         except GeocoderRateLimited:
             # Confirmed for real 2026-09-10: Nominatim's public instance
             # rate-limits/temporarily blocks a server's IP for a cooldown
@@ -227,6 +252,19 @@ class GeocodeReviewActionView(APIView):
                 'nearest_metro_name', 'nearest_metro_distance_km', 'metro_validated', 'metro_override',
             ])
 
+        # Same reasoning as the validate branch above - persists the
+        # correction keyed on locality/country (never rewritten by a
+        # correction, unlike nearest_metro_name) so a future coordinate in
+        # this locality is born already pointed at the corrected place.
+        MetroAdjudication.objects.update_or_create(
+            locality=locality, country=country,
+            defaults={
+                'override_metro_name': resolved['name'],
+                'override_metro_lat': resolved['lat'],
+                'override_metro_lon': resolved['lon'],
+            },
+        )
+
         return HttpResponse(json.dumps({
             'success': True,
             'metro_name': resolved['name'],
@@ -252,26 +290,3 @@ def _major_place_state(name, lat, lon):
         return None
     best = min(matches, key=lambda p: _haversine_km(lat, lon, p['lat'], p['lon']))
     return best['admin1_code'] if best['country_code'] == 'US' else None
-
-
-def _resolve_correction(corrected_name, lat, lon):
-    """Tier 1: exact (case-insensitive) match against the offline
-    major_places.csv gazetteer, nearest-to-this-group if the name matches
-    more than one place worldwide - fast, no network, covers the common
-    case of correcting to another well-known metro. Tier 2: Nominatim
-    forward-geocode (resolve_named_place) for anything not in that curated
-    list - a smaller hometown, a national park, a landmark. Returns
-    {'name', 'lat', 'lon', 'state'} (state is US-only, same reasoning as
-    _major_place_state above - Nominatim's own 'state' is a real name for
-    any country, so tier 2 doesn't have that same limitation) or None if
-    neither tier resolves it."""
-    exact_matches = _exact_major_place_matches(corrected_name)
-    if exact_matches:
-        best = min(exact_matches, key=lambda p: _haversine_km(lat, lon, p['lat'], p['lon']))
-        state = best['admin1_code'] if best['country_code'] == 'US' else None
-        return {'name': best['name'], 'lat': best['lat'], 'lon': best['lon'], 'state': state}
-
-    resolved = resolve_named_place(corrected_name)
-    if resolved is None:
-        return None
-    return {'name': resolved['name'], 'lat': resolved['lat'], 'lon': resolved['lon'], 'state': resolved['state']}

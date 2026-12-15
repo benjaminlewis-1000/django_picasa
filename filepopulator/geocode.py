@@ -78,6 +78,39 @@ def search_major_places(query, limit=10):
     return matches[:limit]
 
 
+def _exact_major_place_matches(name):
+    return [p for p in search_major_places(name, limit=1000) if p['name'].lower() == name.lower()]
+
+
+def resolve_correction(corrected_name, lat, lon):
+    """Tier 1: exact (case-insensitive) match against the offline
+    major_places.csv gazetteer, nearest-to-this-group if the name matches
+    more than one place worldwide - fast, no network, covers the common
+    case of correcting to another well-known metro. Tier 2: Nominatim
+    forward-geocode (resolve_named_place) for anything not in that curated
+    list - a smaller hometown, a national park, a landmark. Returns
+    {'name', 'lat', 'lon', 'state'} (state is US-only, same reasoning as
+    api/geocode_views.py's _major_place_state - Nominatim's own 'state' is
+    a real name for any country, so tier 2 doesn't have that same
+    limitation) or None if neither tier resolves it.
+
+    Lives here (not api/geocode_views.py, which calls this as
+    resolve_correction too) so filepopulator's own
+    reconcile_metro_adjudications/run_geocoding_backfill can resolve an
+    override place's coordinates without a cross-app import from
+    filepopulator into api."""
+    exact_matches = _exact_major_place_matches(corrected_name)
+    if exact_matches:
+        best = min(exact_matches, key=lambda p: _haversine_km(lat, lon, p['lat'], p['lon']))
+        state = best['admin1_code'] if best['country_code'] == 'US' else None
+        return {'name': best['name'], 'lat': best['lat'], 'lon': best['lon'], 'state': state}
+
+    resolved = resolve_named_place(corrected_name)
+    if resolved is None:
+        return None
+    return {'name': resolved['name'], 'lat': resolved['lat'], 'lon': resolved['lon'], 'state': resolved['state']}
+
+
 def find_nearest_metro(lat, lon):
     """Returns (name, distance_km) for the largest populated place within
     the nearest radius band that has any candidate at all, or (None, None)
@@ -423,6 +456,114 @@ def _find_nearby_precise_geocode(lat, lon, candidates, radius_km=GEOCODE_REUSE_R
     return best
 
 
+def _apply_metro_adjudication(cache_entry):
+    """If this coordinate's (locality, country) has already been reviewed
+    (api/geocode_views.py's GeocodeReviewActionView, or the one-time
+    reconcile_metro_adjudications() cleanup below), stamp the new/retried
+    row with that decision immediately so it never resurfaces for review -
+    the actual fix for the "Beavercreek" bug (new coordinates landing in an
+    already-validated place kept reopening the whole group for review,
+    since there was nothing for a brand-new row to inherit a prior
+    decision from). Only called once cache_entry.locality/country are set
+    and lookup_failed is known False - a failed lookup isn't a real place
+    to key an adjudication lookup on."""
+    from filepopulator.models import MetroAdjudication
+
+    adjudication = (
+        MetroAdjudication.objects
+        .filter(locality=cache_entry.locality, country=cache_entry.country)
+        .first()
+    )
+    if adjudication is None:
+        return
+    if adjudication.override_metro_name:
+        cache_entry.nearest_metro_name = adjudication.override_metro_name
+        if adjudication.override_metro_lat is not None and adjudication.override_metro_lon is not None:
+            cache_entry.nearest_metro_distance_km = _haversine_km(
+                cache_entry.lat, cache_entry.lon,
+                adjudication.override_metro_lat, adjudication.override_metro_lon,
+            )
+        cache_entry.metro_override = True
+    cache_entry.metro_validated = True
+
+
+def reconcile_metro_adjudications():
+    """One-time cleanup (also run as a migration data step - see
+    filepopulator/migrations/0038_populate_metro_adjudications.py) for data
+    that predates MetroAdjudication, and safe to re-run any time as a sanity
+    sweep. For every (locality, country) with at least one
+    metro_validated=True GeocodeCache row: if every validated row agrees on
+    the same (nearest_metro_name, metro_override) outcome, persists that as
+    a MetroAdjudication row (creating or updating it, so future coordinates
+    in that locality inherit it via _apply_metro_adjudication above). If
+    validated rows for the same locality disagree - the exact symptom of
+    the bug this exists to clean up, where a mixed group's displayed
+    validated/override fields were effectively arbitrary - there's no way
+    to tell which was the real human decision, so this clears
+    metro_validated/metro_override on every row in that locality/country
+    back to False instead of guessing, so it surfaces for a clean
+    re-review.
+
+    Returns a dict of counts for the caller/migration to log.
+    """
+    from filepopulator.models import GeocodeCache, MetroAdjudication
+
+    rows = list(
+        GeocodeCache.objects.filter(nearest_metro_name__isnull=False)
+        .values('id', 'locality', 'country', 'nearest_metro_name', 'metro_validated', 'metro_override', 'lat', 'lon')
+    )
+    by_locality_country = {}
+    for row in rows:
+        by_locality_country.setdefault((row['locality'], row['country']), []).append(row)
+
+    created = 0
+    updated = 0
+    cleared_groups = 0
+    cleared_rows = 0
+    for (locality, country), group_rows in by_locality_country.items():
+        validated_rows = [r for r in group_rows if r['metro_validated']]
+        if not validated_rows:
+            continue
+
+        signatures = {(r['nearest_metro_name'], r['metro_override']) for r in validated_rows}
+        if len(signatures) > 1:
+            ids = [r['id'] for r in group_rows]
+            GeocodeCache.objects.filter(id__in=ids).update(metro_validated=False, metro_override=False)
+            cleared_groups += 1
+            cleared_rows += len(ids)
+            continue
+
+        metro_name, is_override = next(iter(signatures))
+        override_lat = override_lon = None
+        if is_override:
+            sample = validated_rows[0]
+            resolved = resolve_correction(metro_name, sample['lat'], sample['lon'])
+            if resolved is not None:
+                override_lat, override_lon = resolved['lat'], resolved['lon']
+            # If re-resolution fails (place no longer resolvable, Nominatim
+            # down, etc.) fall through with null lat/lon - a future new
+            # coordinate here still inherits the override NAME via
+            # _apply_metro_adjudication, just without a recomputed
+            # distance; better than blocking this whole cleanup pass on a
+            # live geocoding call for one historical group.
+
+        _, was_created = MetroAdjudication.objects.update_or_create(
+            locality=locality, country=country,
+            defaults={
+                'override_metro_name': metro_name if is_override else None,
+                'override_metro_lat': override_lat,
+                'override_metro_lon': override_lon,
+            },
+        )
+        created += int(was_created)
+        updated += int(not was_created)
+
+    return {
+        'created': created, 'updated': updated,
+        'cleared_groups': cleared_groups, 'cleared_rows': cleared_rows,
+    }
+
+
 def run_geocoding_backfill(limit=None, dry_run=False, log=print):
     """Geocodes every distinct (rounded) GPS coordinate among ImageFiles
     that doesn't already have a GeocodeCache entry, then links matching
@@ -642,6 +783,16 @@ def run_geocoding_backfill(limit=None, dry_run=False, log=print):
                 cache_entry.lookup_error = str(e)
                 result['failed'] += 1
                 log(f"Failed to geocode ({lat}, {lon}): {e}")
+
+        # New/retried coordinate landing in an already-reviewed locality
+        # (api/geocode_views.py's GeocodeReviewActionView, or the one-time
+        # reconcile_metro_adjudications cleanup) inherits that decision
+        # immediately - see _apply_metro_adjudication's own comment for
+        # why this is the actual fix for places resurfacing for review
+        # just because new photos landed there. Skipped for a failed
+        # lookup - not a real place to key an adjudication lookup on.
+        if not cache_entry.lookup_failed:
+            _apply_metro_adjudication(cache_entry)
 
         try:
             with transaction.atomic():

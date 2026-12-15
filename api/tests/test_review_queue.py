@@ -30,7 +30,7 @@ from rest_framework.test import APIClient
 from api.models import ScheduleRule, SlideshowConfig, resolve_active_slideshow_config
 from api.throttles import AccessKeyMediaThrottle
 from face_manager.models import Face, Person
-from filepopulator.models import GeocodeCache, ImageFile, Directory, VideoFile
+from filepopulator.models import GeocodeCache, ImageFile, Directory, VideoFile, MetroAdjudication
 from filepopulator.scripts import create_image_file
 
 from api.tests import FaceFixtureMixin, ApiTestCase, _tiny_jpeg_bytes, ensure_sentinel_people
@@ -564,6 +564,75 @@ class GeocodeReviewTests(ApiTestCase):
         data = json.loads(resp.content)
         names = [r['name'] for r in data['results']]
         self.assertIn('Florence', names)
+
+    def test_validate_action_creates_adjudication_row(self):
+        # The actual fix for the "Beavercreek" bug - a validate action must
+        # also persist a MetroAdjudication row, so a brand-new coordinate
+        # landing in this same locality later inherits "already reviewed"
+        # instead of resurfacing for review (see geocode.py's
+        # _apply_metro_adjudication).
+        resp = self.client.patch(
+            '/api/geocode_review/action/', self._pisa_group_payload(action='validate'),
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+        adjudication = MetroAdjudication.objects.get(locality='Pisa', country='Italy')
+        self.assertIsNone(adjudication.override_metro_name)
+
+    def test_correct_action_creates_adjudication_row_with_override(self):
+        resp = self.client.patch(
+            '/api/geocode_review/action/',
+            self._pisa_group_payload(action='correct', metro_name_correction='Florence'),
+            format='json',
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+
+        adjudication = MetroAdjudication.objects.get(locality='Pisa', country='Italy')
+        self.assertEqual(adjudication.override_metro_name, 'Florence')
+        self.assertIsNotNone(adjudication.override_metro_lat)
+        self.assertIsNotNone(adjudication.override_metro_lon)
+
+    def test_group_validated_only_when_every_row_validated(self):
+        # Fixed 2026-12-15: a group's displayed metro_validated used to just
+        # be the first-encountered row's own flag (arbitrary under
+        # Postgres's unordered scan order) - it must now be True only when
+        # EVERY row in the group is validated.
+        self.pisa_1.metro_validated = True
+        self.pisa_1.save(update_fields=['metro_validated'])
+        # self.pisa_2 is left unvalidated.
+
+        resp = self.client.get('/api/geocode_review/')
+        data = json.loads(resp.content)
+        pisa_row = next(r for r in data['results'] if r['locality'] == 'Pisa')
+        self.assertFalse(pisa_row['metro_validated'])
+
+    def test_re_validating_as_is_after_a_prior_correction_clears_the_override(self):
+        # Correct the Pisa group to Florence first - creates an override
+        # adjudication row.
+        correct_resp = self.client.patch(
+            '/api/geocode_review/action/',
+            self._pisa_group_payload(action='correct', metro_name_correction='Florence'),
+            format='json',
+        )
+        self.assertEqual(correct_resp.status_code, status.HTTP_200_OK)
+        adjudication = MetroAdjudication.objects.get(locality='Pisa', country='Italy')
+        self.assertEqual(adjudication.override_metro_name, 'Florence')
+
+        # The group's nearest_metro_name is now 'Florence' (the correction
+        # rewrites it in place) - _group_filter needs the CURRENT metro name
+        # to find the group again, not the original 'Livorno'.
+        validate_resp = self.client.patch(
+            '/api/geocode_review/action/',
+            self._pisa_group_payload(action='validate', metro_name='Florence'),
+            format='json',
+        )
+        self.assertEqual(validate_resp.status_code, status.HTTP_200_OK)
+
+        adjudication.refresh_from_db()
+        self.assertIsNone(adjudication.override_metro_name)
+        self.assertIsNone(adjudication.override_metro_lat)
+        self.assertIsNone(adjudication.override_metro_lon)
 
 
 def _sha256_hex(data):

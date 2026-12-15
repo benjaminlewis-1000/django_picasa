@@ -658,6 +658,157 @@ class BackfillGeocodingTests(TestCase):
         self.assertEqual(ApplicationError.objects.count(), 0)
 
 
+class MetroAdjudicationBackfillInheritanceTests(TestCase):
+    """run_geocoding_backfill()'s _apply_metro_adjudication() call -- a new
+    coordinate landing in an already-adjudicated (locality, country) should
+    inherit that decision immediately rather than defaulting to unreviewed
+    (the "Beavercreek" bug, see CLAUDE.md/MetroAdjudication's own
+    docstring)."""
+
+    def _make_bare_image_file(self, filename, lat, lon):
+        directory, _ = Directory.objects.get_or_create(dir_path=os.path.dirname(filename))
+        obj = ImageFile(
+            filename=filename,
+            directory=directory,
+            thumbnail_small="",
+            pixel_hash=binascii.hexlify(os.urandom(16)).decode(),
+            file_hash=binascii.hexlify(os.urandom(16)).decode(),
+            width=10, height=10,
+            gps_lat_decimal=lat, gps_lon_decimal=lon,
+        )
+        ImageFile.objects.bulk_create([obj])
+        return ImageFile.objects.get(filename=filename)
+
+    def test_new_coordinate_in_already_validated_locality_inherits_validation(self):
+        from filepopulator.models import GeocodeCache, MetroAdjudication
+
+        # Existing, already-reviewed row for this locality/country -- rural
+        # central Montana, far outside any find_nearest_metro() radius band
+        # (see FindNearestMetroTests.test_remote_location_has_no_match), so
+        # the metro pick itself is irrelevant to this test.
+        GeocodeCache.objects.create(
+            lat=47.0623, lon=-109.4280, locality='Testville', country='Testland',
+            nearest_metro_name=None, metro_validated=True, metro_override=False,
+        )
+        MetroAdjudication.objects.create(
+            locality='Testville', country='Testland', override_metro_name=None,
+        )
+
+        # A new, distinct coordinate (>150m away, so the proximity-reuse
+        # check doesn't short-circuit the mocked reverse_geocode_precise
+        # call below) that reverse-geocodes to the same locality/country.
+        img = self._make_bare_image_file("/tmp/geocode_test/testville_new.jpg", 47.0700, -109.4400)
+
+        fake_result = {
+            'locality': 'Testville', 'county': None, 'state': None,
+            'country': 'Testland', 'display_name': 'Testville, Testland',
+            'raw_response': {'address': {}},
+        }
+        with mock.patch('filepopulator.geocode.reverse_geocode_precise', return_value=fake_result):
+            call_command('backfill_geocoding')
+
+        img.refresh_from_db()
+        self.assertIsNotNone(img.geocode)
+        self.assertEqual(img.geocode.locality, 'Testville')
+        self.assertTrue(img.geocode.metro_validated)
+        self.assertFalse(img.geocode.metro_override)
+
+    def test_new_coordinate_inherits_a_correction_override(self):
+        from filepopulator.models import GeocodeCache, MetroAdjudication
+
+        GeocodeCache.objects.create(
+            lat=47.0623, lon=-109.4280, locality='Testville', country='Testland',
+            nearest_metro_name=None, metro_validated=True, metro_override=False,
+        )
+        # Florence's real coordinates (same ones the gazetteer resolves to --
+        # see api/tests/test_review_queue.py's gazetteer-correction test for
+        # the same place used the same way).
+        MetroAdjudication.objects.create(
+            locality='Testville', country='Testland',
+            override_metro_name='Florence', override_metro_lat=43.7696, override_metro_lon=11.2558,
+        )
+
+        img = self._make_bare_image_file("/tmp/geocode_test/testville_override.jpg", 47.0750, -109.4500)
+
+        fake_result = {
+            'locality': 'Testville', 'county': None, 'state': None,
+            'country': 'Testland', 'display_name': 'Testville, Testland',
+            'raw_response': {'address': {}},
+        }
+        with mock.patch('filepopulator.geocode.reverse_geocode_precise', return_value=fake_result):
+            call_command('backfill_geocoding')
+
+        img.refresh_from_db()
+        self.assertEqual(img.geocode.nearest_metro_name, 'Florence')
+        self.assertTrue(img.geocode.metro_override)
+        self.assertTrue(img.geocode.metro_validated)
+        self.assertIsNotNone(img.geocode.nearest_metro_distance_km)
+        # A real haversine distance from rural Montana to Florence, Italy --
+        # not the original (None - too remote for any metro match) algorithm
+        # distance, and not some trivially-small placeholder.
+        self.assertGreater(img.geocode.nearest_metro_distance_km, 1000)
+
+
+class ReconcileMetroAdjudicationsTests(TestCase):
+    """reconcile_metro_adjudications() -- the one-time/idempotent cleanup
+    that backfills MetroAdjudication rows from pre-existing validated
+    GeocodeCache data, or clears a group whose validated rows disagree
+    (the exact historical shape of the "Beavercreek" bug, see
+    MetroAdjudication's own docstring)."""
+
+    def test_reconcile_backfills_from_consistent_validated_group(self):
+        from filepopulator.geocode import reconcile_metro_adjudications
+        from filepopulator.models import GeocodeCache, MetroAdjudication
+
+        GeocodeCache.objects.create(
+            lat=43.7000, lon=10.4000, locality='Pisa', country='Italy',
+            nearest_metro_name='Livorno', nearest_metro_distance_km=20.0,
+            metro_validated=True, metro_override=False,
+        )
+        GeocodeCache.objects.create(
+            lat=43.7050, lon=10.4050, locality='Pisa', country='Italy',
+            nearest_metro_name='Livorno', nearest_metro_distance_km=21.0,
+            metro_validated=True, metro_override=False,
+        )
+
+        result = reconcile_metro_adjudications()
+
+        self.assertEqual(result['created'], 1)
+        self.assertEqual(MetroAdjudication.objects.count(), 1)
+        adjudication = MetroAdjudication.objects.get(locality='Pisa', country='Italy')
+        self.assertIsNone(adjudication.override_metro_name)
+
+    def test_reconcile_clears_disagreeing_group(self):
+        from filepopulator.geocode import reconcile_metro_adjudications
+        from filepopulator.models import GeocodeCache, MetroAdjudication
+
+        # Simulates the exact historical bug being cleaned up: two rows in
+        # the same locality, both (incorrectly, pre-fix) marked validated,
+        # but disagreeing on the metro pick -- no way to tell which was the
+        # real human decision.
+        GeocodeCache.objects.create(
+            lat=43.7000, lon=10.4000, locality='Pisa', country='Italy',
+            nearest_metro_name='Livorno', nearest_metro_distance_km=20.0,
+            metro_validated=True, metro_override=False,
+        )
+        GeocodeCache.objects.create(
+            lat=43.7050, lon=10.4050, locality='Pisa', country='Italy',
+            nearest_metro_name='Florence', nearest_metro_distance_km=50.0,
+            metro_validated=True, metro_override=False,
+        )
+
+        result = reconcile_metro_adjudications()
+
+        self.assertEqual(result['cleared_groups'], 1)
+        self.assertEqual(result['cleared_rows'], 2)
+        self.assertEqual(
+            MetroAdjudication.objects.filter(locality='Pisa', country='Italy').count(), 0,
+        )
+        for row in GeocodeCache.objects.filter(locality='Pisa', country='Italy'):
+            self.assertFalse(row.metro_validated)
+            self.assertFalse(row.metro_override)
+
+
 class BackfillOwnTracksGpsTaskTests(TestCase):
     """The recurring Celery task -- backfill_camera_gps() itself is
     already thoroughly tested directly (see filepopulator/tests.py's
