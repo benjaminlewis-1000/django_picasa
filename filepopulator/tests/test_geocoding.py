@@ -748,6 +748,39 @@ class MetroAdjudicationBackfillInheritanceTests(TestCase):
         # distance, and not some trivially-small placeholder.
         self.assertGreater(img.geocode.nearest_metro_distance_km, 1000)
 
+    def test_new_coordinate_inherits_use_locality_as_metro(self):
+        from filepopulator.models import GeocodeCache, MetroAdjudication
+
+        GeocodeCache.objects.create(
+            lat=47.0623, lon=-109.4280, locality='Testville', country='Testland',
+            nearest_metro_name='Testville', nearest_metro_distance_km=0.0,
+            metro_validated=True, metro_override=True,
+        )
+        MetroAdjudication.objects.create(
+            locality='Testville', country='Testland', use_locality_as_metro=True,
+        )
+
+        img = self._make_bare_image_file("/tmp/geocode_test/testville_use_locality.jpg", 47.0750, -109.4500)
+
+        fake_result = {
+            'locality': 'Testville', 'county': None, 'state': None,
+            'country': 'Testland', 'display_name': 'Testville, Testland',
+            'raw_response': {'address': {}},
+        }
+        with mock.patch('filepopulator.geocode.reverse_geocode_precise', return_value=fake_result):
+            call_command('backfill_geocoding')
+
+        img.refresh_from_db()
+        # A brand-new coordinate inherits "use locality as metro" with ITS
+        # OWN locality (which happens to also be 'Testville' here, since
+        # that's the only reverse-geocode result mocked) and a real 0.0
+        # distance, not some stale distance carried over from the
+        # adjudication's own creation.
+        self.assertEqual(img.geocode.nearest_metro_name, 'Testville')
+        self.assertEqual(img.geocode.nearest_metro_distance_km, 0.0)
+        self.assertTrue(img.geocode.metro_override)
+        self.assertTrue(img.geocode.metro_validated)
+
 
 class ReconcileMetroAdjudicationsTests(TestCase):
     """reconcile_metro_adjudications() -- the one-time/idempotent cleanup
@@ -807,6 +840,36 @@ class ReconcileMetroAdjudicationsTests(TestCase):
         for row in GeocodeCache.objects.filter(locality='Pisa', country='Italy'):
             self.assertFalse(row.metro_validated)
             self.assertFalse(row.metro_override)
+
+    def test_reconcile_recognizes_historical_use_locality_group_without_reresolving(self):
+        from filepopulator.geocode import reconcile_metro_adjudications
+        from filepopulator.models import GeocodeCache, MetroAdjudication
+
+        # A validated group whose metro name already equals its own
+        # locality (however it got that way - the old "correct" action
+        # typed in the same name, or the new use_locality action) should
+        # be recognized as use_locality_as_metro going forward, not frozen
+        # as a fixed override name requiring a Nominatim/gazetteer
+        # re-resolution every time this function runs.
+        GeocodeCache.objects.create(
+            lat=43.7000, lon=10.4000, locality='Pisa', country='Italy',
+            nearest_metro_name='Pisa', nearest_metro_distance_km=0.0,
+            metro_validated=True, metro_override=True,
+        )
+        GeocodeCache.objects.create(
+            lat=43.7050, lon=10.4050, locality='Pisa', country='Italy',
+            nearest_metro_name='Pisa', nearest_metro_distance_km=0.0,
+            metro_validated=True, metro_override=True,
+        )
+
+        with mock.patch('filepopulator.geocode.resolve_correction') as mock_resolve:
+            result = reconcile_metro_adjudications()
+            mock_resolve.assert_not_called()
+
+        self.assertEqual(result['created'], 1)
+        adjudication = MetroAdjudication.objects.get(locality='Pisa', country='Italy')
+        self.assertTrue(adjudication.use_locality_as_metro)
+        self.assertIsNone(adjudication.override_metro_name)
 
 
 class BackfillOwnTracksGpsTaskTests(TestCase):

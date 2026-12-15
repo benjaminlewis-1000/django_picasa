@@ -753,6 +753,17 @@ class MetroAdjudication(models.Model):
     # every single time. Unused when override_metro_name is null.
     override_metro_lat = models.FloatField(null=True, blank=True)
     override_metro_lon = models.FloatField(null=True, blank=True)
+    # A third, distinct decision from override_metro_name above (added
+    # 2026-12-15, per the user's own request): "just use the precise
+    # reverse-geocoded locality itself as the metro name" (e.g. locality
+    # "Bothell" with the algorithm proposing metro "Seattle" - this lets a
+    # reviewer say "no, just Bothell" instead of either accepting Seattle
+    # or typing in a specific replacement). Deliberately its own flag
+    # rather than setting override_metro_name=locality: the distance for
+    # this mode is always 0 (the metro IS the coordinate's own precise
+    # place, not some other point to measure a haversine distance to) -
+    # see _apply_metro_adjudication in geocode.py.
+    use_locality_as_metro = models.BooleanField(default=False)
     adjudicated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
