@@ -150,6 +150,38 @@ def guess_date_from_filename(filename):
     return min(candidates)
 
 
+def date_from_mtime(filename):
+    """Best-effort date extraction from a file's own filesystem mtime,
+    used ONLY as a fallback when there's no EXIF date AND no usable
+    guess_date_from_filename() result (see ImageFile._get_date_taken())
+    -- never overrides either of those.
+
+    mtime is frequently preserved across a copy/rsync onto this server,
+    long before any ingestion scan ever finds the file -- confirmed
+    2026-12-16 against a real batch of no-EXIF/gibberish-filename
+    photos where mtime held a real, old (2018/2019), plausible date.
+    It's not reliable in general though (a re-save/re-export/bulk-touch
+    can reset it to something unrelated to the real capture date), so
+    callers must never treat a mtime-derived date as EXIF-grade
+    (dateTakenValid must stay False for it).
+
+    Returns a tz-aware UTC datetime, or None if the file can't be
+    stat'd or its mtime isn't a plausible capture date (same bounds as
+    guess_date_from_filename(): not before 1990, not in the future).
+    """
+    try:
+        mtime = os.path.getmtime(filename)
+    except OSError:
+        return None
+    try:
+        dt = datetime.fromtimestamp(mtime, tz=pytz.utc)
+    except (ValueError, OSError, OverflowError):
+        return None
+    if _FILENAME_DATE_MIN <= dt <= timezone.now():
+        return dt
+    return None
+
+
 def _heic_style_exif(image):
     """Build an EXIF dict shaped like the legacy `Image._getexif()` API
     (decoded top-level tag names, GPSInfo as a raw numeric-keyed sub-dict)
@@ -1456,6 +1488,24 @@ class ImageFile(models.Model):
                 # untouched, silently discarding a successfully-recovered
                 # filename-based date everywhere except this one field.
                 self.dateTakenUTC = filename_guess.timestamp()
+            else:
+                # Still nothing -- fall back to the file's own mtime
+                # rather than leaving dateTaken at the now() placeholder
+                # above (today, every time, for every such file). No
+                # worse than now() even when mtime isn't a real signal
+                # (e.g. a just-uploaded file, where mtime == upload
+                # time == now() anyway). dateTakenValid stays False,
+                # same as the filename-guess case above -- see
+                # date_from_mtime()'s own docstring for why a mtime
+                # guess must never be trusted the way a real EXIF date
+                # is (e.g. api/media_timeline_views.py's
+                # MediaTimelinePeopleView filters on dateTakenValid
+                # specifically to keep junk dates out of its per-person
+                # "earliest real photo" estimate).
+                mtime_date = date_from_mtime(self.filename)
+                if mtime_date is not None:
+                    self.dateTaken = mtime_date
+                    self.dateTakenUTC = mtime_date.timestamp()
 
         # settings.LOGGER.error('Hi, debug here:')
 

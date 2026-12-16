@@ -32,11 +32,12 @@ from PIL import Image
 import unittest
 from unittest import mock
 import pillow_heif
+import pytz
 
 from django.core.management import call_command
 from django.core.management.base import CommandError
 
-from filepopulator.models import ImageFile, Directory, DuplicateFile, FailedImageFile, PhotoCollection, guess_date_from_filename, VideoFile, FailedVideoFile, DuplicateVideoFile
+from filepopulator.models import ImageFile, Directory, DuplicateFile, FailedImageFile, PhotoCollection, date_from_mtime, guess_date_from_filename, VideoFile, FailedVideoFile, DuplicateVideoFile
 from filepopulator.scripts import create_image_file, add_from_root_dir, delete_removed_photos, update_dirs_datetime, check_file_mods, delete_old_thumbnails
 from filepopulator.video_scripts import create_video_file, add_videos_from_root_dir, delete_removed_videos, _parse_exif_date, compute_video_content_hash
 from face_manager.models import Face, get_default_blank_person
@@ -118,6 +119,41 @@ class GuessDateFromFilenameTests(unittest.TestCase):
         self.assertEqual(got.isoformat(), '2016-12-19T01:01:11.865000+00:00')
 
 
+class DateFromMtimeTests(unittest.TestCase):
+    """Unit tests for date_from_mtime() -- the fallback used when a file
+    has neither a real EXIF date nor a usable guess_date_from_filename()
+    result (see ImageFile._get_date_taken()). Uses a real temp file with
+    os.utime() to control its mtime directly, rather than a fixture --
+    the function only ever reads the filesystem's own mtime, nothing
+    about the file's content matters."""
+
+    def setUp(self):
+        fd, self.path = tempfile.mkstemp(suffix='.jpg')
+        os.close(fd)
+        self.addCleanup(lambda: os.path.exists(self.path) and os.remove(self.path))
+
+    def _set_mtime(self, dt):
+        ts = dt.timestamp()
+        os.utime(self.path, (ts, ts))
+
+    def test_plausible_mtime_is_recovered(self):
+        self._set_mtime(pytz.utc.localize(datetime(2018, 3, 16, 17, 30, 18)))
+        result = date_from_mtime(self.path)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.isoformat(), '2018-03-16T17:30:18+00:00')
+
+    def test_mtime_before_1990_is_rejected(self):
+        self._set_mtime(pytz.utc.localize(datetime(1980, 1, 1)))
+        self.assertIsNone(date_from_mtime(self.path))
+
+    def test_mtime_in_the_future_is_rejected(self):
+        self._set_mtime(timezone.now() + timedelta(days=2))
+        self.assertIsNone(date_from_mtime(self.path))
+
+    def test_nonexistent_file_returns_none(self):
+        self.assertIsNone(date_from_mtime('/tmp/does_not_exist_date_from_mtime_test.jpg'))
+
+
 class GetDateTakenFilenameFallbackTests(unittest.TestCase):
     """Integration-style coverage for ImageFile._get_date_taken()'s use of
     guess_date_from_filename() as a fallback -- constructs a bare,
@@ -146,6 +182,10 @@ class GetDateTakenFilenameFallbackTests(unittest.TestCase):
         self.assertEqual(obj.dateTaken.isoformat(), '2018-06-15T08:00:00+00:00')
 
     def test_no_exif_and_unparseable_filename_falls_back_to_now_unchanged(self):
+        # No real file at this path either, so date_from_mtime() can't
+        # recover anything -- confirms the final now() tier still fires
+        # when every earlier fallback (EXIF, filename, mtime) comes up
+        # empty, not just when mtime isn't tried at all.
         obj = ImageFile(filename='/photos/x/received_3804555136348326.jpeg')
         obj.exifDict = None
         before = timezone.now()
@@ -153,6 +193,46 @@ class GetDateTakenFilenameFallbackTests(unittest.TestCase):
         after = timezone.now()
         self.assertFalse(obj.dateTakenValid)
         self.assertTrue(before <= obj.dateTaken <= after)
+
+    def test_no_exif_and_unparseable_filename_falls_back_to_mtime_when_plausible(self):
+        # Real motivating case (2026-12-16): old scanned/downloaded
+        # photos with gibberish filenames and no EXIF at all, where the
+        # filesystem's own mtime is a real, old, plausible date
+        # (confirmed against a real batch under lewis_parents/Pictures/
+        # Josh's Pictures/). Previously these all silently fell through
+        # to now() -- the moment the scan happened to run -- instead of
+        # using mtime, a strictly better guess.
+        fd, path = tempfile.mkstemp(suffix='_received_3804555136348326.jpeg')
+        os.close(fd)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        mtime_dt = pytz.utc.localize(datetime(2018, 3, 16, 17, 30, 18))
+        ts = mtime_dt.timestamp()
+        os.utime(path, (ts, ts))
+
+        obj = ImageFile(filename=path)
+        obj.exifDict = None
+        obj._get_date_taken()
+
+        self.assertFalse(obj.dateTakenValid)
+        self.assertEqual(obj.dateTaken.isoformat(), '2018-03-16T17:30:18+00:00')
+        self.assertEqual(obj.dateTakenUTC, obj.dateTaken.timestamp())
+
+    def test_filename_guess_is_preferred_over_mtime_when_both_available(self):
+        # Filename-derived dates stay higher priority than mtime, same
+        # as the live fallback order (EXIF > filename > mtime > now()).
+        fd, path = tempfile.mkstemp(prefix='IMG_20200101_120000_', suffix='.jpg')
+        os.close(fd)
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        mtime_dt = pytz.utc.localize(datetime(2018, 3, 16, 17, 30, 18))
+        ts = mtime_dt.timestamp()
+        os.utime(path, (ts, ts))
+
+        obj = ImageFile(filename=path)
+        obj.exifDict = None
+        obj._get_date_taken()
+
+        self.assertFalse(obj.dateTakenValid)
+        self.assertEqual(obj.dateTaken.isoformat(), '2020-01-01T12:00:00+00:00')
 
     def test_device_clock_reset_exif_date_is_rejected_falls_back_to_filename(self):
         # Real bug, found 2026-10-28: a genuine EXIF DateTimeOriginal
@@ -243,6 +323,91 @@ class BackfillDatesFromFilenameTests(TestCase):
         original_date = ImageFile.objects.get(pk=obj.pk).dateTaken
 
         call_command('backfill_dates_from_filename', '--dry-run')
+
+        obj.refresh_from_db()
+        self.assertEqual(obj.dateTaken, original_date)
+
+
+@override_settings(MEDIA_ROOT="/tmp/filepopulator_test_media")
+class BackfillDatesFromMtimeTests(TestCase):
+    """backfill_dates_from_mtime -- same shape as
+    BackfillDatesFromFilenameTests, but for the mtime fallback tier
+    added 2026-12-16 (real motivating case: old scanned/downloaded
+    photos with gibberish filenames and no EXIF, where the file's own
+    mtime is a real, old, plausible date -- see date_from_mtime()'s own
+    docstring)."""
+
+    def _ingest_real_image_at(self, dest_filename, fixture_name='1.JPG'):
+        val_dir = settings.FILEPOPULATOR_VAL_DIRECTORY
+        src = os.path.join(val_dir, 'naming', 'good', fixture_name)
+        os.makedirs(os.path.dirname(dest_filename), exist_ok=True)
+        shutil.copy(src, dest_filename)
+        create_image_file(dest_filename)
+        return ImageFile.objects.get(filename=dest_filename)
+
+    def test_backfill_updates_dateTaken_from_mtime_when_no_filename_date(self):
+        dest = '/tmp/date_backfill_mtime_test/received_3804555136348326.jpeg'
+        obj = self._ingest_real_image_at(dest, fixture_name='2.jpg')
+        mtime_dt = pytz.utc.localize(datetime(2018, 3, 16, 17, 30, 18))
+        ts = mtime_dt.timestamp()
+        os.utime(dest, (ts, ts))
+        ImageFile.objects.filter(pk=obj.pk).update(dateTakenValid=False)
+
+        call_command('backfill_dates_from_mtime')
+
+        obj.refresh_from_db()
+        self.assertFalse(obj.dateTakenValid)
+        self.assertEqual(obj.dateTaken.isoformat(), '2018-03-16T17:30:18+00:00')
+        self.assertEqual(obj.dateTakenUTC, obj.dateTaken.timestamp())
+
+    def test_filename_date_is_preferred_over_mtime(self):
+        dest = '/tmp/date_backfill_mtime_test/IMG_20200101_120000.jpg'
+        obj = self._ingest_real_image_at(dest)
+        mtime_dt = pytz.utc.localize(datetime(2018, 3, 16, 17, 30, 18))
+        ts = mtime_dt.timestamp()
+        os.utime(dest, (ts, ts))
+        ImageFile.objects.filter(pk=obj.pk).update(dateTakenValid=False)
+
+        call_command('backfill_dates_from_mtime')
+
+        obj.refresh_from_db()
+        self.assertEqual(obj.dateTaken.isoformat(), '2020-01-01T12:00:00+00:00')
+
+    def test_row_with_implausible_mtime_is_left_alone(self):
+        dest = '/tmp/date_backfill_mtime_test/received_implausible.jpeg'
+        obj = self._ingest_real_image_at(dest, fixture_name='2.jpg')
+        old_dt = pytz.utc.localize(datetime(1980, 1, 1))
+        ts = old_dt.timestamp()
+        os.utime(dest, (ts, ts))
+        ImageFile.objects.filter(pk=obj.pk).update(dateTakenValid=False)
+        original_date = ImageFile.objects.get(pk=obj.pk).dateTaken
+
+        call_command('backfill_dates_from_mtime')
+
+        obj.refresh_from_db()
+        self.assertEqual(obj.dateTaken, original_date)
+
+    def test_row_with_valid_exif_is_never_touched(self):
+        dest = '/tmp/date_backfill_mtime_test/IMG_20200101_120000_realexif.jpg'
+        obj = self._ingest_real_image_at(dest)
+        ImageFile.objects.filter(pk=obj.pk).update(dateTakenValid=True)
+        original_date = ImageFile.objects.get(pk=obj.pk).dateTaken
+
+        call_command('backfill_dates_from_mtime')
+
+        obj.refresh_from_db()
+        self.assertEqual(obj.dateTaken, original_date)
+
+    def test_dry_run_writes_nothing(self):
+        dest = '/tmp/date_backfill_mtime_test/received_dryrun.jpeg'
+        obj = self._ingest_real_image_at(dest, fixture_name='2.jpg')
+        mtime_dt = pytz.utc.localize(datetime(2018, 3, 16, 17, 30, 18))
+        ts = mtime_dt.timestamp()
+        os.utime(dest, (ts, ts))
+        ImageFile.objects.filter(pk=obj.pk).update(dateTakenValid=False)
+        original_date = ImageFile.objects.get(pk=obj.pk).dateTaken
+
+        call_command('backfill_dates_from_mtime', '--dry-run')
 
         obj.refresh_from_db()
         self.assertEqual(obj.dateTaken, original_date)
@@ -364,5 +529,43 @@ class ParseExifVideoDateTests(unittest.TestCase):
         # date via dateutil.parser instead of None.
         result = _parse_exif_date('not a real date at all')
         self.assertIsNone(result)
+
+
+class GetVideoDateTakenMtimeFallbackTests(unittest.TestCase):
+    """video_scripts._get_video_date_taken() gained the same mtime
+    fallback tier as ImageFile._get_date_taken() on 2026-12-16 -- covers
+    the fallback order (exif > filename > mtime > now()) directly, using
+    a real temp file so date_from_mtime() has something real to stat."""
+
+    def setUp(self):
+        fd, self.path = tempfile.mkstemp(suffix='_received_3804555136348326.jpeg')
+        os.close(fd)
+        self.addCleanup(lambda: os.path.exists(self.path) and os.remove(self.path))
+
+    def _set_mtime(self, dt):
+        ts = dt.timestamp()
+        os.utime(self.path, (ts, ts))
+
+    def test_no_exif_or_filename_date_falls_back_to_plausible_mtime(self):
+        self._set_mtime(pytz.utc.localize(datetime(2018, 3, 16, 17, 30, 18)))
+        date, valid = _video_scripts_module._get_video_date_taken(self.path, {})
+        self.assertFalse(valid)
+        self.assertEqual(date.isoformat(), '2018-03-16T17:30:18+00:00')
+
+    def test_no_exif_or_filename_date_and_no_plausible_mtime_falls_back_to_now(self):
+        self._set_mtime(pytz.utc.localize(datetime(1980, 1, 1)))
+        before = timezone.now()
+        date, valid = _video_scripts_module._get_video_date_taken(self.path, {})
+        after = timezone.now()
+        self.assertFalse(valid)
+        self.assertTrue(before <= date <= after)
+
+    def test_real_exif_date_wins_over_mtime(self):
+        self._set_mtime(pytz.utc.localize(datetime(2018, 3, 16, 17, 30, 18)))
+        date, valid = _video_scripts_module._get_video_date_taken(
+            self.path, {'DateTimeOriginal': '2025:11:27 01:31:30'},
+        )
+        self.assertTrue(valid)
+        self.assertEqual((date.year, date.month, date.day), (2025, 11, 27))
 
 

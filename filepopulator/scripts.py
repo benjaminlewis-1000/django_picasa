@@ -674,8 +674,13 @@ def add_from_root_dir(root_dir):
                 and os.path.getctime(f.filename) == f.file_mod_time
             ]
 
-            # New files:
-            new_files = list(
+            # New files. sorted(), not list() -- see
+            # video_scripts.add_videos_from_root_dir()'s identical fix
+            # (2026-12-16) for why: a plain set's iteration order is
+            # randomized per-process, so which of two byte-identical
+            # files discovered in the SAME scan becomes "the original"
+            # vs. gets recorded as a duplicate was previously arbitrary.
+            new_files = sorted(
                 set(actual_file_list) - set(db_file_list) - set(dup_file_list)
                 - set(unchanged_failed_file_list)
             )

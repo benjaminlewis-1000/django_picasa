@@ -32,7 +32,7 @@ from django.utils import timezone
 
 from .models import (
     Directory, DuplicateVideoFile, FailedVideoFile, PhotoCollection, VideoFile, VIDEO_EXTENSION_REGEX,
-    guess_date_from_filename,
+    date_from_mtime, guess_date_from_filename,
 )
 
 FFPROBE_TIMEOUT_SECONDS = 30
@@ -139,9 +139,11 @@ def _get_video_date_taken(file_path, exif):
     """Same fallback order as ImageFile._get_date_taken(): a real
     metadata date first, then a best-effort guess from the filename
     (many of these video filenames embed a capture timestamp the same
-    way phone photo filenames do), then now() as a last resort with
-    dateTakenValid=False either way for the filename-guess and no-match
-    cases."""
+    way phone photo filenames do), then the file's own mtime, then
+    now() as a last resort -- dateTakenValid=False for every tier
+    except the real metadata date (see date_from_mtime()'s own
+    docstring for why a mtime guess must never be trusted like a real
+    metadata date)."""
     date = _parse_exif_date(exif.get('DateTimeOriginal') or exif.get('CreateDate'))
     if date is not None:
         return date, True
@@ -149,6 +151,10 @@ def _get_video_date_taken(file_path, exif):
     filename_guess = guess_date_from_filename(file_path)
     if filename_guess is not None:
         return filename_guess, False
+
+    mtime_date = date_from_mtime(file_path)
+    if mtime_date is not None:
+        return mtime_date, False
 
     return timezone.now(), False
 
@@ -449,7 +455,18 @@ def add_videos_from_root_dir(root_dirs):
             if os.path.exists(f.filename) and os.path.getctime(f.filename) == f.file_mod_time
         ]
 
-        new_files = list(
+        # sorted(), not list() -- a plain set's iteration order depends
+        # on Python's per-process (randomized by default) string hash
+        # seed, so which of two byte-identical files discovered in the
+        # SAME scan becomes "the original" vs. gets recorded as a
+        # DuplicateVideoFile was previously arbitrary and non-
+        # reproducible run to run. Confirmed 2026-12-16 while chasing
+        # down test_multiple_roots_are_all_walked's long-documented
+        # "intermittent, cause not fully chased down" flakiness -- it
+        # fails ~consistently across repeated real runs (4/4 in one
+        # check), exactly what randomized set ordering predicts, not a
+        # one-off scheduling fluke.
+        new_files = sorted(
             set(actual_file_list) - set(db_file_list) - set(unchanged_failed_file_list)
         )
         print(f"New video file length is {len(new_files)}")
