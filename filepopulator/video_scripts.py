@@ -31,8 +31,8 @@ from django.conf import settings
 from django.utils import timezone
 
 from .models import (
-    Directory, DuplicateVideoFile, FailedVideoFile, PhotoCollection, VideoFile, VIDEO_EXTENSION_REGEX,
-    date_from_mtime, guess_date_from_filename,
+    DateTakenSource, Directory, DuplicateVideoFile, FailedVideoFile, PhotoCollection, VideoFile,
+    VIDEO_EXTENSION_REGEX, date_from_mtime, guess_date_from_filename,
 )
 
 FFPROBE_TIMEOUT_SECONDS = 30
@@ -143,20 +143,26 @@ def _get_video_date_taken(file_path, exif):
     now() as a last resort -- dateTakenValid=False for every tier
     except the real metadata date (see date_from_mtime()'s own
     docstring for why a mtime guess must never be trusted like a real
-    metadata date)."""
+    metadata date).
+
+    Returns (date, date_taken_valid, date_taken_source) -- the third
+    element is a DateTakenSource value recording which tier actually
+    produced the date, purely informational (see DateTakenSource's own
+    docstring -- dateTakenValid/date_taken_valid above remains the one
+    real trust gate)."""
     date = _parse_exif_date(exif.get('DateTimeOriginal') or exif.get('CreateDate'))
     if date is not None:
-        return date, True
+        return date, True, DateTakenSource.EXIF
 
     filename_guess = guess_date_from_filename(file_path)
     if filename_guess is not None:
-        return filename_guess, False
+        return filename_guess, False, DateTakenSource.FILENAME_GUESS
 
     mtime_date = date_from_mtime(file_path)
     if mtime_date is not None:
-        return mtime_date, False
+        return mtime_date, False, DateTakenSource.MTIME
 
-    return timezone.now(), False
+    return timezone.now(), False, DateTakenSource.UNKNOWN
 
 
 def compute_video_content_hash(file_path):
@@ -323,7 +329,7 @@ def create_video_file(file_path):
             video = VideoFile(filename=file_path)
 
     exif = _run_exiftool(file_path)
-    date_taken, date_taken_valid = _get_video_date_taken(file_path, exif)
+    date_taken, date_taken_valid, date_taken_source = _get_video_date_taken(file_path, exif)
 
     directory_path = os.path.dirname(file_path)
     # Mirrors ImageFile._get_dir() -- resolves which PhotoCollection this
@@ -372,6 +378,7 @@ def create_video_file(file_path):
     video.dateTaken = date_taken
     video.dateTakenUTC = date_taken.timestamp()
     video.dateTakenValid = date_taken_valid
+    video.date_taken_source = date_taken_source
     video.dateModified = datetime.fromtimestamp(os.path.getctime(file_path))
 
     lat = exif.get('GPSLatitude')

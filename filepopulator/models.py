@@ -182,6 +182,26 @@ def date_from_mtime(filename):
     return None
 
 
+class DateTakenSource(models.TextChoices):
+    """Which fallback tier actually produced dateTaken/dateTakenUTC --
+    shared by ImageFile and VideoFile, since both run the identical
+    EXIF -> filename guess -> mtime -> now() fallback chain (see
+    ImageFile._get_date_taken()/video_scripts._get_video_date_taken()).
+
+    Purely informational -- dateTakenValid is still the one gate every
+    date-trusting feature (e.g. api/media_timeline_views.py's
+    MediaTimelinePeopleView) already checks, and stays True ONLY for
+    EXIF. This just records which of the three False-tier fallbacks (or
+    none at all) actually produced the stored value, for anyone who
+    later wants to treat e.g. MTIME as "usable but approximate" without
+    touching that existing valid/invalid gate.
+    """
+    EXIF = 'exif', 'EXIF metadata'
+    FILENAME_GUESS = 'filename_guess', 'Guessed from filename'
+    MTIME = 'mtime', 'File modification time'
+    UNKNOWN = 'unknown', 'Unknown (now() placeholder)'
+
+
 def _heic_style_exif(image):
     """Build an EXIF dict shaped like the legacy `Image._getexif()` API
     (decoded top-level tag names, GPSInfo as a raw numeric-keyed sub-dict)
@@ -884,6 +904,16 @@ class ImageFile(models.Model):
     dateTaken = models.DateTimeField( default=datetime(2018, 1, 1) )
     dateTakenUTC = models.FloatField(default=0)
     dateTakenValid = models.BooleanField(default=False)
+    # db_default, not just default -- see CLAUDE.md's 2026-09-18 incident
+    # write-up (a stale long-running celery worker's INSERT silently
+    # omitted a NOT-NULL Python-default-only column, violating the
+    # constraint) for why any NOT-NULL field written to by the ingestion
+    # pipeline needs the default pushed to Postgres itself, not left as
+    # a Python-side-only convenience.
+    date_taken_source = models.CharField(
+        max_length=16, choices=DateTakenSource.choices,
+        default=DateTakenSource.UNKNOWN, db_default=DateTakenSource.UNKNOWN,
+    )
 
     # isProcessed -- whether the photo has had faces detected.
     isProcessed = models.BooleanField(default=False)
@@ -1422,8 +1452,9 @@ class ImageFile(models.Model):
     def _get_date_taken(self):
         # Default comparison date - we want the earliest date.
         self.dateTaken = timezone.now()
-        # Flag for if we found a date taken in the EXIF data. 
+        # Flag for if we found a date taken in the EXIF data.
         self.dateTakenValid = False
+        self.date_taken_source = DateTakenSource.UNKNOWN
 
         if self.exifDict is not None:
             dateTakenKeys = ['DateTime', 'DateTimeOriginal', 'DateTimeDigitized']
@@ -1467,6 +1498,7 @@ class ImageFile(models.Model):
                         self.dateTaken = date
                         self.dateTakenValid = True
                         self.dateTakenUTC = date.timestamp()
+                        self.date_taken_source = DateTakenSource.EXIF
         else:
         #    self.dateTaken = timezone.now()
         #    self.dateTakenValid = False
@@ -1488,6 +1520,7 @@ class ImageFile(models.Model):
                 # untouched, silently discarding a successfully-recovered
                 # filename-based date everywhere except this one field.
                 self.dateTakenUTC = filename_guess.timestamp()
+                self.date_taken_source = DateTakenSource.FILENAME_GUESS
             else:
                 # Still nothing -- fall back to the file's own mtime
                 # rather than leaving dateTaken at the now() placeholder
@@ -1506,6 +1539,7 @@ class ImageFile(models.Model):
                 if mtime_date is not None:
                     self.dateTaken = mtime_date
                     self.dateTakenUTC = mtime_date.timestamp()
+                    self.date_taken_source = DateTakenSource.MTIME
 
         # settings.LOGGER.error('Hi, debug here:')
 
@@ -1865,8 +1899,14 @@ class VideoFile(models.Model):
     # False whenever no real creation date could be recovered at all
     # (confirmed a real, permanent case for some old digitized home
     # movies with literally no embedded metadata) -- dateTaken then
-    # falls back to file mtime, same as ImageFile's own convention.
+    # falls back to a filename guess, then file mtime, then now() --
+    # see _get_video_date_taken(), same fallback chain/convention as
+    # ImageFile's own.
     dateTakenValid = models.BooleanField(default=False)
+    date_taken_source = models.CharField(
+        max_length=16, choices=DateTakenSource.choices,
+        default=DateTakenSource.UNKNOWN, db_default=DateTakenSource.UNKNOWN,
+    )
 
     # isProcessed -- whether faces have been extracted (Phase 3, not
     # built yet as of this field's introduction).
