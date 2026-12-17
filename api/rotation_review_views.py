@@ -20,6 +20,7 @@
 import re
 
 from django.conf import settings
+from django.db.models import Q
 from django.db.models.expressions import RawSQL
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -44,49 +45,108 @@ def _preview_url(host_url, image):
     )
 
 
+def _parse_seeded_cursor(after):
+    """`after` for the seeded (shuffled) ordering is "<shuffle_key>:<id>"
+    -- the id is needed as a tiebreaker since md5 collisions, while
+    astronomically unlikely, aren't impossible. Returns None for a
+    missing/malformed cursor (-> first page), never raises."""
+    if not after or ':' not in after:
+        return None
+    key, _, id_part = after.rpartition(':')
+    if not key:
+        return None
+    try:
+        return key, int(id_part)
+    except ValueError:
+        return None
+
+
+def _parse_plain_cursor(after):
+    """`after` for the id-order fallback is just the last id seen."""
+    try:
+        return int(after)
+    except (TypeError, ValueError):
+        return None
+
+
 class RotationReviewListView(APIView):
     """Lists ImageFiles currently FLAGGED for human rotation review.
 
-    GET /api/rotation_review/?limit=&offset=&seed=
-    Returns [{id, filename, proposed_rotation_degrees, face_count,
-    preview_url}, ...].
+    GET /api/rotation_review/?limit=&after=&seed=
+    Returns {count, results: [{id, filename, proposed_rotation_degrees,
+    face_count, preview_url, sort_key}, ...], next_after}.
 
     Ordering (2026-11-20): shuffled, but *stably* -- per `seed` (any
     string the frontend generates once per review session and resends
     on every page of that session), each row sorts by md5(id || seed),
     a value fixed for that id/seed pair regardless of which other rows
-    are still in the FLAGGED queryset. That's what makes offset-based
-    paging safe here even though rows keep leaving the underlying table
-    as the reviewer confirms/dismisses them (see the frontend's own
-    comment on why `offset` is `rows.length`, not a running fetch
-    count) -- a real `ORDER BY random()` would reshuffle the remaining
-    rows on every request and skip/duplicate across pages. No `seed` ->
-    falls back to the original `order_by('id')` (also what an invalid/
-    out-of-pattern seed gets, rather than erroring).
+    are still in the FLAGGED queryset. No `seed` -> falls back to plain
+    `order_by('id')` (also what an invalid/out-of-pattern seed gets,
+    rather than erroring).
+
+    Pagination (2026-12-17, replacing offset/count): keyset, not
+    OFFSET. `after` is the exact `sort_key` of the last row the caller
+    already has (omit it for the first page); the next page is
+    "WHERE sort_key > after", via real index/value comparisons, never
+    a re-derived "skip N rows" count. Each result carries its own
+    `sort_key` so the frontend just echoes the last row's value back
+    as `after` -- no separate running offset to track. `next_after` is
+    the cursor for the next page, or null once there's nothing left.
+
+    This replaces an earlier OFFSET-based design that was provably
+    broken: offset re-derives "position N" from a COUNT every single
+    request, so a new image getting FLAGGED by the background rotation
+    audit *while someone is paging through the grid* (a realistic,
+    continuous occurrence, not an edge case -- see CLAUDE.md's
+    2026-11-06 write-up) shifts every row after it forward by one.
+    That replays an already-seen row on the very next page instead of
+    skipping it -- confirmed as the real cause of image 464396
+    appearing twice in the grid. A keyset cursor is immune to this: it
+    only ever asks "what sorts after this specific value", regardless
+    of how many rows were inserted or removed anywhere else in the
+    set, whether ahead of or behind the cursor.
     """
 
     permission_classes = (IsAuthenticated,)
 
     def get(self, request, *args, **kwargs):
         limit = _clamped_limit(request, default=25, maximum=200)
-        try:
-            offset = max(0, int(request.query_params.get('offset', 0)))
-        except (TypeError, ValueError):
-            offset = 0
         seed = request.query_params.get('seed', '')
+        after = request.query_params.get('after', '')
 
         host_url = f'https://{request.get_host()}/api'
-        queryset = ImageFile.objects.filter(
+        base_queryset = ImageFile.objects.filter(
             rotation_scan_state=ImageFile.RotationScanState.FLAGGED,
         )
-        if _SEED_RE.match(seed):
-            queryset = queryset.annotate(
+        total = base_queryset.count()
+
+        seeded = bool(_SEED_RE.match(seed))
+        if seeded:
+            queryset = base_queryset.annotate(
                 _shuffle_key=RawSQL("md5(id::text || %s)", (seed,)),
-            ).order_by('_shuffle_key')
+            ).order_by('_shuffle_key', 'id')
+            cursor = _parse_seeded_cursor(after)
+            if cursor is not None:
+                after_key, after_id = cursor
+                queryset = queryset.filter(
+                    Q(_shuffle_key__gt=after_key) | Q(_shuffle_key=after_key, id__gt=after_id)
+                )
         else:
-            queryset = queryset.order_by('id')
-        total = queryset.count()
-        page = list(queryset[offset:offset + limit])
+            queryset = base_queryset.order_by('id')
+            after_id = _parse_plain_cursor(after)
+            if after_id is not None:
+                queryset = queryset.filter(id__gt=after_id)
+
+        # Fetch one extra row so "is there a next page" is a real check
+        # against the data, not just "was this page full" -- a page
+        # that happens to end exactly at the last row must report
+        # next_after=None, not a cursor pointing at nothing.
+        page = list(queryset[:limit + 1])
+        has_more = len(page) > limit
+        page = page[:limit]
+
+        def sort_key_for(image):
+            return f"{image._shuffle_key}:{image.id}" if seeded else str(image.id)
 
         results = [
             {
@@ -95,10 +155,12 @@ class RotationReviewListView(APIView):
                 'proposed_rotation_degrees': image.proposed_rotation_degrees,
                 'face_count': image.face_set.count(),
                 'preview_url': _preview_url(host_url, image),
+                'sort_key': sort_key_for(image),
             }
             for image in page
         ]
-        return Response({'count': total, 'results': results})
+        next_after = results[-1]['sort_key'] if (has_more and results) else None
+        return Response({'count': total, 'results': results, 'next_after': next_after})
 
 
 class RotationReviewBulkActionView(APIView):

@@ -44,20 +44,47 @@ class RotationReviewListViewTests(ApiTestCase):
         self.assertIn(f"id={self.flagged.id}", row['preview_url'])
         self.assertIn(settings.RANDOM_ACCESS_KEY, row['preview_url'])
 
-    def test_limit_and_offset_are_respected(self):
+    def test_limit_and_keyset_paging_are_respected(self):
         second = self.make_image(relative_fixture="naming/good/3.JPEG")
         second.rotation_scan_state = ImageFile.RotationScanState.FLAGGED
         second.proposed_rotation_degrees = 180.0
         second.save(update_fields=['rotation_scan_state', 'proposed_rotation_degrees'])
 
-        resp = self.client.get("/api/rotation_review/?limit=1&offset=0")
+        resp = self.client.get("/api/rotation_review/?limit=1")
         self.assertEqual(len(resp.data['results']), 1)
         self.assertEqual(resp.data['count'], 2)
         first_page_id = resp.data['results'][0]['id']
+        next_after = resp.data['next_after']
+        self.assertIsNotNone(next_after)
 
-        resp = self.client.get("/api/rotation_review/?limit=1&offset=1")
+        resp = self.client.get(f"/api/rotation_review/?limit=1&after={next_after}")
         self.assertEqual(len(resp.data['results']), 1)
         self.assertNotEqual(resp.data['results'][0]['id'], first_page_id)
+        # Nothing left after the second page.
+        self.assertIsNone(resp.data['next_after'])
+
+    def test_a_new_row_inserted_ahead_of_the_cursor_does_not_cause_a_repeat(self):
+        # The exact bug this pagination scheme replaces an offset-based
+        # one to fix: a new image getting FLAGGED by the background
+        # audit *between* page fetches must never cause an
+        # already-returned row to reappear on the next page.
+        second = self.make_image(relative_fixture="naming/good/3.JPEG")
+        second.rotation_scan_state = ImageFile.RotationScanState.FLAGGED
+        second.save(update_fields=['rotation_scan_state'])
+
+        resp = self.client.get("/api/rotation_review/?limit=1&seed=stableseed")
+        first_page_id = resp.data['results'][0]['id']
+        next_after = resp.data['next_after']
+
+        # Simulate the audit flagging a brand-new image in the gap
+        # between the two requests.
+        third = self.make_image(relative_fixture="naming/good/4.jpeg")
+        third.rotation_scan_state = ImageFile.RotationScanState.FLAGGED
+        third.save(update_fields=['rotation_scan_state'])
+
+        resp = self.client.get(f"/api/rotation_review/?limit=10&seed=stableseed&after={next_after}")
+        ids = [row['id'] for row in resp.data['results']]
+        self.assertNotIn(first_page_id, ids)
 
     EXTRA_FIXTURES = ["naming/good/3.JPEG", "naming/good/4.jpeg", "naming/good/6.JpEg"]
 
