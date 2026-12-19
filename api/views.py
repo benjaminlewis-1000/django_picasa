@@ -263,28 +263,34 @@ def render_404(request, message):
     response.status_code = 404
     return response
 
-class UserViewSet(viewsets.ModelViewSet):
-    """
-    API endpoint that allows users to be viewed or edited.
-    """
-    # The permission class means that the user must be
-    # logged in to see this. 
-    permission_classes = (IsAuthenticated,)
-    queryset = User.objects.all()
+# Read-only viewsets below (2026-12-19): none of the real clients (web
+# frontends, PhotoVerify, net_slideshow) ever used the generic create/
+# update/destroy routes these used to expose as full ModelViewSets -- only
+# list/retrieve and the custom @action routes. Those generic routes let any
+# logged-in user delete images/directories/faces (cascading to Face rows),
+# repoint ImageFile.filename at any file on the server, or upload arbitrary
+# files as a face thumbnail. Custom @actions are unaffected by this: DRF
+# routes them independently of which CRUD mixins a viewset includes.
+
+
+class UserViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin-only, read-only. Previously full CRUD for ANY logged-in user,
+    which let a non-admin change another account's email -- and since
+    AutheliaOIDCAuthentication maps a mobile bearer token to a Django user
+    by email, that was a path to signing in as the admin. User management
+    belongs in Django admin / Authelia, not this API."""
+    permission_classes = (IsAdminUser,)
+    queryset = User.objects.all().order_by('id')
     serializer_class = api_ser.UserSerializer
 
-class GroupViewSet(viewsets.ModelViewSet):
-    """
-    API endpoint that allows users to be viewed or edited.
-    """
-    permission_classes = (IsAuthenticated,)
-    queryset = Group.objects.all()
+class GroupViewSet(viewsets.ReadOnlyModelViewSet):
+    """Admin-only, read-only -- same reasoning as UserViewSet."""
+    permission_classes = (IsAdminUser,)
+    queryset = Group.objects.all().order_by('id')
     serializer_class = api_ser.GroupSerializer
 
-class ImageViewSet(FiltersMixin, viewsets.ModelViewSet):
-    """
-    API endpoint that allows users to be viewed or edited.
-    """
+class ImageViewSet(FiltersMixin, viewsets.ReadOnlyModelViewSet):
+    """Read-only ImageFile list/detail."""
     permission_classes = (IsAuthenticated,)
 
     queryset = ImageFile.objects.all()
@@ -309,11 +315,12 @@ class ImageViewSet(FiltersMixin, viewsets.ModelViewSet):
     }
 
 
-class VideoViewSet(FiltersMixin, viewsets.ModelViewSet):
+class VideoViewSet(FiltersMixin, viewsets.ReadOnlyModelViewSet):
     """Phase 4 (slideshow serving) -- mirrors ImageViewSet. Slideshow-
     reachable (not just IsAuthenticated) since the slideshow client has
     no session auth, same reasoning as filteredImagesView/KeyedImageView
-    below."""
+    below. Read-only: as a full ModelViewSet this let the (public)
+    slideshow key PATCH or DELETE any video and its faces."""
     permission_classes = (HasSlideshowKeyOrAuthenticated,)
 
     queryset = VideoFile.objects.all()
@@ -338,7 +345,7 @@ class VideoViewSet(FiltersMixin, viewsets.ModelViewSet):
     }
 
 # Use URL filters https://github.com/manjitkumar/drf-url-filters
-class DirectoryViewSet(FiltersMixin, viewsets.ModelViewSet):
+class DirectoryViewSet(FiltersMixin, viewsets.ReadOnlyModelViewSet):
 
     permission_classes = (IsAuthenticated,)
 
@@ -1191,8 +1198,14 @@ class PersonParamView(APIView):
         return HttpResponse(json.dumps(js), content_type='application/json')
 
 
-class FaceViewSet(viewsets.ModelViewSet):
-    permission_classes = (IsAuthenticated,) 
+class FaceViewSet(viewsets.ReadOnlyModelViewSet):
+    # Read-only for the generic routes -- every real write goes through the
+    # @action methods below (assign_face_to_person, bulk_operation, etc.),
+    # which keep Face's own bookkeeping (rejected_fields, cluster group,
+    # validated flags) consistent. A generic PUT/PATCH could set
+    # declared_name directly, bypassing all of that, and upload any file
+    # as face_thumbnail.
+    permission_classes = (IsAuthenticated,)
 
     queryset = Face.objects.all()
     serializer_class = api_ser.FaceSerializer

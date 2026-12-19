@@ -166,6 +166,20 @@ class DirectorySerializer(QueryFieldsMixin, serializers.HyperlinkedModelSerializ
 
 class FaceSerializer(QueryFieldsMixin, serializers.HyperlinkedModelSerializer):
 
+    # Plain Person ids, not hyperlinks: a HyperlinkedModelSerializer
+    # defaults these FKs to links to the "person-detail" route, which
+    # stopped existing when PersonViewSet became a bare GenericViewSet --
+    # so every GET /api/faces/ and /api/faces/<id>/ 500'd with
+    # ImproperlyConfigured (found 2026-12-19 by the endpoint-lockdown
+    # tests; no client was calling it). The *_name method fields below
+    # already give the human-readable side.
+    declared_name = serializers.PrimaryKeyRelatedField(read_only=True)
+    poss_ident1 = serializers.PrimaryKeyRelatedField(read_only=True)
+    poss_ident2 = serializers.PrimaryKeyRelatedField(read_only=True)
+    poss_ident3 = serializers.PrimaryKeyRelatedField(read_only=True)
+    poss_ident4 = serializers.PrimaryKeyRelatedField(read_only=True)
+    poss_ident5 = serializers.PrimaryKeyRelatedField(read_only=True)
+
     face_name = serializers.SerializerMethodField(read_only=True)
     poss_face_name1 = serializers.SerializerMethodField(read_only=True)
     poss_face_name2 = serializers.SerializerMethodField(read_only=True)

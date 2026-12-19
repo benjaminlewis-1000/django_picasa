@@ -164,7 +164,17 @@ class AutheliaOIDCAuthentication(authentication.BaseAuthentication):
             )
 
         User = get_user_model()
-        user = User.objects.filter(email__iexact=email).first()
+        # Django doesn't enforce unique emails, and this used to take
+        # .first() of however many accounts matched -- so two accounts
+        # sharing an email made "which local user does this token log in
+        # as" arbitrary. Refuse rather than guess.
+        matches = list(User.objects.filter(email__iexact=email)[:2])
+        if len(matches) > 1:
+            logger.warning("Bearer token email %s matches more than one local account; refusing.", email)
+            raise exceptions.AuthenticationFailed(
+                "This email matches more than one local account; ask an admin to fix it."
+            )
+        user = matches[0] if matches else None
         if user is None:
             raise exceptions.AuthenticationFailed(
                 f"No local account for {email}. Log in to the web app once first."

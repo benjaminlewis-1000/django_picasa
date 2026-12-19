@@ -240,6 +240,23 @@ class AutheliaOIDCAuthenticationTests(TestCase):
         resp = self._get(self._token())
         self.assertIn(resp.status_code, self.REJECTED)
 
+    def test_email_shared_by_two_accounts_is_rejected_not_guessed(self):
+        # Used to log in as whichever matching account .first() returned.
+        # Case differs on purpose -- the lookup is case-insensitive, so
+        # this is a real collision, not two distinct emails.
+        User.objects.create_user(username="other_account", email="PERSON@example.COM", password="x")
+        resp = self._get(self._token())
+        self.assertIn(resp.status_code, self.REJECTED)
+        self.assertIn("more than one", resp.content.decode())
+
+    def test_unique_email_still_maps_to_its_account(self):
+        # Guard against the ambiguity check over-rejecting: an unrelated
+        # second account with a different email must not affect login.
+        User.objects.create_user(username="unrelated", email="someone.else@example.com", password="x")
+        from api.authentication import AutheliaOIDCAuthentication
+        user = AutheliaOIDCAuthentication()._user_from_claims({"email": "person@example.com"})
+        self.assertEqual(user.pk, self.user.pk)
+
     def test_jwks_fetch_failure_returns_503_not_401(self):
         # A transient JWKS outage must NOT look like a bad token -- 401
         # would make the app throw away a perfectly valid session.
