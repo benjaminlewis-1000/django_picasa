@@ -2,6 +2,18 @@
 
 # https://github.com/DoTheEvo/Traefik-v2-examples
 # version: "3.3"
+
+# Cap each container's own stdout/stderr log (`docker logs`). Docker's
+# json-file driver keeps growing forever without max-size, and there's no
+# host-wide default in /etc/docker/daemon.json. Applied per service below
+# rather than via daemon.json, which would change every container on this
+# host. Takes effect when a container is recreated.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
 services:
   # Now running with cloudflared, public hostname is
   # picasa.exploretheworld.tech, with service at
@@ -31,9 +43,16 @@ services:
       # Add the following line to your /etc/profile:
       # HOST_IP=`ip route | grep default | awk '{print $9}'`
       # - DOCKER_HOST_IP=${HOST_IP}
+    logging: *default-logging
     ports:
       - "${CLIENT_FACE_PORT}:${CLIENT_FACE_PORT}/udp"
-      - 44480:8000
+      # Localhost only. The public path is Cloudflare -> cloudflared ->
+      # picasa_api:8000 over the docker network, which doesn't use this
+      # published port at all. Bound to every interface, anything on the
+      # LAN could reach gunicorn directly, bypassing Cloudflare and forging
+      # the CF-Connecting-IP/X-Forwarded-For headers the throttles trust
+      # (api/throttles.py).
+      - "127.0.0.1:44480:8000"
       #- "5001:5001/udp"
      # - 5000:5000
      # - 5001:5001
@@ -116,6 +135,7 @@ services:
 #    command: ["flower", "--broker=redis://task_redis:6379/0", "--port=8888"]  
     command: celery flower --port=5555 --namespace=picasa
     container_name: flower
+    logging: *default-logging
 #    working_dir: /app 
     networks:
       - traefik_proxy
@@ -156,9 +176,15 @@ services:
     env_file:
       - .env
     restart: always
+    logging: *default-logging
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      # From .env, never a literal here: this file is in a public repo, and
+      # the old literal "postgres" was the live superuser password (rotated
+      # 2026-12-19). Only read when initializing a FRESH data directory;
+      # changing it later does nothing to an existing database -- rotate
+      # with ALTER ROLE via the local socket instead.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
       # All cron-scheduled maintenance (backup, prune, weekly vacuum swap)
       # lives in this container now -- set TZ so crontab_root's times mean
       # Eastern, not UTC. tzdata (Dockerfile_postgres) has to be installed
@@ -205,7 +231,12 @@ services:
       - "user=postgres"
     container_name: db_picasa
     ports:
-      - '5433:5432'
+      # Localhost only (was every interface). picasa_api reaches this as
+      # db_picasa:5432 over the docker network and doesn't use the
+      # published port. Note that every other container on traefik_proxy
+      # can still reach db_picasa:5432 directly, so the superuser password
+      # matters regardless of this binding.
+      - '127.0.0.1:5433:5432'
     networks:
       - traefik_proxy
 
@@ -219,6 +250,7 @@ services:
     networks:
       - traefik_proxy
     container_name: redis_picasa
+    logging: *default-logging
 
   apache_fileserve:
     # image: httpd:2.4-alpine
@@ -230,6 +262,7 @@ services:
     image:
       httpd_image
     container_name: picasa_media_apache
+    logging: *default-logging
     env_file:
       - .env
 #    expose:
