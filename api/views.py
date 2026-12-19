@@ -1874,13 +1874,12 @@ class KeyedImageView(APIView):
                 if not _slideshow_sig_valid('image', id_key, params.get('sig')):
                     return err_404('Invalid or expired sig.')
             elif 'access_key' not in params.keys():
-                print("no access key")
-                print(request.user.is_authenticated)
                 return err_404('Access key not provided.')
             else:
-                if params['access_key'] != settings.RANDOM_ACCESS_KEY:
-                    # print(params['access_key'], settings.RANDOM_ACCESS_KEY)
-                    print(settings.RANDOM_ACCESS_KEY)
+                # Constant-time compare, and never log the real key -- the
+                # invalid-key branch used to print() it to stdout (i.e.
+                # `docker logs`) on every failed attempt.
+                if not hmac.compare_digest(str(params['access_key']), settings.RANDOM_ACCESS_KEY):
                     return err_404('Invalid access key.')
 
         def getAndCheckID(obj_type, id_key):
@@ -2197,9 +2196,7 @@ class filteredImagesView(APIView):
     throttle_classes = [SlideshowListThrottle]
 
     def get(self, request, *args, **kwargs):
-        # print(self.request.query_params)
         params = self.request.query_params
-        print(params)
 
         # video_query mirrors p_query but built against VideoFile's own
         # reverse 'face' relation (source_video_file, not
@@ -2264,7 +2261,6 @@ class filteredImagesView(APIView):
                 if video_years_query is not None:
                     video_query = video_query | video_years_query if video_query is not None else video_years_query
 
-            print(p_query)
             if p_query is None:
                 # Query params were present but none were 'people'/
                 # 'year_start'/'year_end' (e.g. just '?key=...') -- p_query
@@ -2664,18 +2660,19 @@ class ParameterViewSet(viewsets.ViewSet):
     def list(self, request):
         instance = api_ser.ParameterSerializer.Parameters()
         if not request.user.is_authenticated:
-            # The slideshow key alone (unlike a real session) does NOT
-            # earn you Apache's actual media credentials - that key is
-            # unavoidably public (baked into net_slideshow's frontend
-            # bundle, readable by anyone who loads the page), so
-            # anything gated only by it has to be treated as public
-            # too. random_access_key is fine to hand out here (just a
-            # low-stakes nonce gating KeyedImageView/KeyedVideoView,
-            # rotated per process) - img_server_user/img_server_pw are
-            # real Basic Auth credentials for the whole media library
-            # and must stay behind a real login.
+            # The slideshow key alone (unlike a real session) earns
+            # nothing secret here - that key is unavoidably public (baked
+            # into net_slideshow's frontend bundle, readable by anyone who
+            # loads the page), so anything gated only by it has to be
+            # treated as public too. That includes random_access_key: it
+            # unlocks every face crop and full source photo by id through
+            # KeyedImageView, so handing it out here made the whole library
+            # readable by anyone with the slideshow page (2026-12-19 fix).
+            # net_slideshow itself never calls this endpoint - it uses
+            # per-item `sig` tokens from image_list instead.
             instance.img_server_user = None
             instance.img_server_pw = None
+            instance.random_access_key = None
         serializer = api_ser.ParameterSerializer(instance=instance, many=False)
         return Response(serializer.data)
 

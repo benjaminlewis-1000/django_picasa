@@ -127,7 +127,23 @@ else:
     HOST_DOMAIN = 'http://localhost'
     FRONTEND_DOMAIN = 'localhost:3000'
 
-RANDOM_ACCESS_KEY = ''.join([random.choice(string.ascii_letters + string.digits) for n in range(32)])
+# Shared, unscoped key for KeyedImageView's face_array/face_source/
+# face_highlight/full_small types when called without a session (handed
+# to authenticated clients via /api/parameters/ and the mobile endpoints).
+#
+# Derived from SECRET_KEY, not random: gunicorn has no --preload, so each
+# worker imports this file separately and a fresh random value would
+# differ per worker (a key handed out by one worker would be rejected by
+# the next). It used to be random.choice() right after the random.seed()
+# above -- i.e. a pure function of today's date, reproducible by anyone
+# who read this (public) file. HMAC of SECRET_KEY is identical in every
+# worker and across restarts, but can't be computed without the secret.
+# Bump the label to rotate it.
+import hashlib as _hashlib
+import hmac as _hmac
+RANDOM_ACCESS_KEY = _hmac.new(
+    SECRET_KEY.encode(), b'django_picasa.random_access_key.v1', _hashlib.sha256,
+).hexdigest()[:32]
 # print(MEDIA_URL)
 
 # Set up logging

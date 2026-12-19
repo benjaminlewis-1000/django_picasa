@@ -291,15 +291,18 @@ class ParameterCredentialExposureTests(ApiTestCase):
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertIsNone(resp.data['img_server_user'])
         self.assertIsNone(resp.data['img_server_pw'])
-        # The low-stakes nonce is still fine to hand out - that's what
-        # KeyedImageView/KeyedVideoView actually gate on.
-        self.assertTrue(resp.data['random_access_key'])
+        # Not even the access key any more: it unlocks every face crop
+        # and source photo by id through KeyedImageView, and the
+        # slideshow key is public (2026-12-19 fix).
+        self.assertIsNone(resp.data['random_access_key'])
+        self.assertNotIn(settings.RANDOM_ACCESS_KEY, resp.content.decode())
 
     def test_authenticated_session_still_gets_real_media_credentials(self):
         resp = self.client.get('/api/parameters/')
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertEqual(resp.data['img_server_user'], settings.MEDIA_URL_USER)
         self.assertEqual(resp.data['img_server_pw'], settings.MEDIA_URL_PW)
+        self.assertEqual(resp.data['random_access_key'], settings.RANDOM_ACCESS_KEY)
 
 
 class CsrfCookieViewTests(ApiTestCase):
