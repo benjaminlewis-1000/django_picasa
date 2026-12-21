@@ -668,14 +668,14 @@ class ImageFileTests(TestCase):
         for n in range(num_to_remove):
             os.remove(self.goodFiles[n])
 
-        delete_removed_photos()
+        delete_removed_photos(roots=[self.tmp_valid_dir])
         # First pass only flags them as missing -- not deleted yet.
         self.assertEqual(ImageFile.objects.count(), before_len)
         # Backdate past the grace period, as if they'd been missing a while.
         ImageFile.objects.filter(filename__in=self.goodFiles[:num_to_remove]).update(
             missing_since=timezone.now() - settings.MISSING_FILE_GRACE_PERIOD - timedelta(minutes=1)
         )
-        delete_removed_photos()
+        delete_removed_photos(roots=[self.tmp_valid_dir])
 
         # Test length of database
         updated_files = ImageFile.objects.all()
@@ -1067,7 +1067,7 @@ class DeleteRemovedPhotosGracePeriodTests(TestCase):
         self.assertIsNone(ImageFile.objects.get(filename=gone_path).missing_since)
 
         os.remove(gone_path)
-        delete_removed_photos()
+        delete_removed_photos(roots=[self.tmp_valid_dir])
 
         row = ImageFile.objects.get(filename=gone_path)
         self.assertIsNotNone(row.missing_since)
@@ -1080,7 +1080,7 @@ class DeleteRemovedPhotosGracePeriodTests(TestCase):
         ImageFile.objects.filter(filename=gone_path).update(
             missing_since=timezone.now() - settings.MISSING_FILE_GRACE_PERIOD - timedelta(minutes=1)
         )
-        delete_removed_photos()
+        delete_removed_photos(roots=[self.tmp_valid_dir])
 
         self.assertFalse(ImageFile.objects.filter(filename=gone_path).exists())
 
@@ -1092,7 +1092,7 @@ class DeleteRemovedPhotosGracePeriodTests(TestCase):
         ImageFile.objects.filter(filename=gone_path).update(
             missing_since=timezone.now() - timedelta(hours=1)
         )
-        delete_removed_photos()
+        delete_removed_photos(roots=[self.tmp_valid_dir])
 
         self.assertTrue(ImageFile.objects.filter(filename=gone_path).exists())
 
@@ -1106,7 +1106,7 @@ class DeleteRemovedPhotosGracePeriodTests(TestCase):
         create_image_file(path)
         ImageFile.objects.filter(filename=path).update(missing_since=timezone.now())
 
-        delete_removed_photos()
+        delete_removed_photos(roots=[self.tmp_valid_dir])
 
         row = ImageFile.objects.get(filename=path)
         self.assertIsNone(row.missing_since)
@@ -1219,7 +1219,7 @@ class MovedFileFaceContinuityTests(TestCase):
 
         # And the stale missing_since should self-heal on the next pass,
         # now that the row's file genuinely exists again at the new path.
-        delete_removed_photos()
+        delete_removed_photos(roots=[self.tmp_valid_dir])
         moved.refresh_from_db()
         self.assertIsNone(moved.missing_since)
 
@@ -1249,7 +1249,7 @@ class MovedFileFaceContinuityTests(TestCase):
         ImageFile.objects.filter(pk=old_id).update(
             missing_since=timezone.now() - settings.MISSING_FILE_GRACE_PERIOD - timedelta(minutes=1)
         )
-        delete_removed_photos()
+        delete_removed_photos(roots=[self.tmp_valid_dir])
         self.assertFalse(ImageFile.objects.filter(pk=old_id).exists())
         self.assertFalse(Face.objects.filter(source_image_file_id=old_id).exists())
 

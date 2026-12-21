@@ -1,0 +1,240 @@
+"""Safety checks around deleting ImageFile/VideoFile rows whose file is
+gone from disk (delete_removed_photos() / delete_removed_videos()).
+
+Added 2026-12-20 (audit item H1). Before this, the only protection was
+MISSING_FILE_GRACE_PERIOD: a row was marked missing on the first pass
+and deleted 24h later. Every library root is on one disk, so a disk that
+failed to mount (Docker then bind-mounts empty directories) would have
+deleted every row and every tagged Face a day later.
+
+The rules, per configured root:
+1. The root must exist, be readable and not be empty -- otherwise none
+   of its rows are touched.
+2. If more than settings.REMOVAL_BLOCK_FRACTION of its rows go missing
+   in one pass (and at least REMOVAL_BLOCK_MIN_COUNT), nothing under it
+   is marked or deleted. Moves don't count toward this: the scheduled task
+   only runs the pass right after a complete scan, by which point
+   create_image_file()/create_video_file() have already re-pointed a
+   moved row at its new path.
+3. Only "file not found" counts as missing. Permission and I/O errors
+   (os.path.isfile() used to return False for those too) are treated as
+   unknown and left alone.
+4. Each problem raises one ApplicationError per outage, not one per run.
+5. Rows outside every configured root are never touched.
+
+A genuine removal the guards block (a whole folder deleted on purpose)
+is handled by `manage.py confirm_removed_files --root <path>`, which
+deletes the confirmed-missing rows directly after showing what goes.
+"""
+import os
+import stat
+
+from django.conf import settings
+from django.utils import timezone
+
+import common
+
+PRESENT = 'present'
+MISSING = 'missing'
+UNKNOWN = 'unknown'
+
+ALERT_SOURCE = 'filepopulator.removal_guard'
+
+
+def file_status(path):
+    """PRESENT / MISSING / UNKNOWN for one tracked file. Only a genuine
+    "not there" is MISSING; any other OSError (EIO from a failing disk,
+    EACCES, a stale mount) is UNKNOWN, since it says nothing about
+    whether the file still exists."""
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return MISSING
+    except OSError:
+        return UNKNOWN
+    return PRESENT if stat.S_ISREG(st.st_mode) else MISSING
+
+
+def root_problem(root):
+    """None if the root looks usable, otherwise a short reason."""
+    try:
+        with os.scandir(root) as entries:
+            for _ in entries:
+                return None
+        return 'is empty'
+    except FileNotFoundError:
+        return 'does not exist'
+    except NotADirectoryError:
+        return 'is not a directory'
+    except OSError as e:
+        return f'could not be read ({e.strerror or e})'
+
+
+def alert_once(source, key, message):
+    """log_error(), unless an undismissed ApplicationError from the same
+    source already contains `key` -- so an outage that lasts days raises
+    one alert, not one every scheduled run. Returns True if it logged."""
+    from common.models import ApplicationError
+    if ApplicationError.objects.filter(source=source, dismissed=False, message__contains=key).exists():
+        return False
+    common.log_error(source, message)
+    return True
+
+
+def image_roots():
+    """Every root the photo scan walks: each PhotoCollection's root."""
+    from .models import PhotoCollection
+    return [c.root_directory for c in PhotoCollection.objects.all()]
+
+
+def video_roots():
+    """Every root the video scan walks: each collection's root plus its
+    extra_video_roots (see load_videos_into_db())."""
+    from .models import PhotoCollection
+    roots = []
+    for c in PhotoCollection.objects.all():
+        roots.append(c.root_directory)
+        roots.extend(c.extra_video_roots or [])
+    return roots
+
+
+def _normalize_roots(roots):
+    # Longest first, so a nested root claims its own rows rather than
+    # its parent.
+    cleaned = {r.rstrip('/') or '/' for r in roots if r}
+    return sorted(cleaned, key=len, reverse=True)
+
+
+def _root_for(path, roots):
+    for root in roots:
+        prefix = root if root.endswith('/') else root + '/'
+        if path.startswith(prefix):
+            return root
+    return None
+
+
+def rows_by_root(model, roots):
+    """({root: [(pk, filename, missing_since), ...]}, count outside every
+    root), with roots normalized and nested roots claiming their own rows."""
+    roots = _normalize_roots(roots)
+    by_root = {root: [] for root in roots}
+    outside = 0
+    for pk, filename, missing_since in model.objects.values_list('id', 'filename', 'missing_since').iterator():
+        root = _root_for(filename, roots)
+        if root is None:
+            outside += 1
+        else:
+            by_root[root].append((pk, filename, missing_since))
+    return by_root, outside
+
+
+def run_removal_pass(model, roots, *, label, now=None):
+    """Mark/clear/delete rows of `model` (ImageFile or VideoFile) under
+    `roots`, applying the rules in this module's docstring.
+
+    label: 'photo' or 'video', only used in messages.
+
+    Returns a summary dict, mostly for tests.
+    """
+    now = now or timezone.now()
+    grace = settings.MISSING_FILE_GRACE_PERIOD
+    by_root, outside = rows_by_root(model, roots)
+
+    summary = {
+        'outside_roots': outside,
+        'skipped_roots': {},
+        'marked': 0, 'cleared': 0, 'deleted': 0, 'unknown': 0,
+    }
+    if outside:
+        settings.LOGGER.warning(
+            f"removal pass: {outside} {label} row(s) are outside every configured root; left untouched."
+        )
+
+    for root, rows in by_root.items():
+        if not rows:
+            continue
+
+        problem = root_problem(root)
+        if problem:
+            summary['skipped_roots'][root] = problem
+            message = (
+                f"{label.capitalize()} root '{root}' {problem}, but {len(rows)} {label} row(s) are "
+                f"tracked under it. Nothing under it will be marked missing or deleted until it's "
+                f"back. If the disk or share isn't mounted, remount it; if the folder really was "
+                f"removed on purpose, run: manage.py confirm_removed_files --root '{root}'"
+            )
+            settings.LOGGER.error(f"removal pass: {message}")
+            alert_once(f'{ALERT_SOURCE}.root_unavailable', f"'{root}'", message)
+            continue
+
+        present, missing, unknown = [], [], []
+        for pk, filename, missing_since in rows:
+            status = file_status(filename)
+            if status == PRESENT:
+                present.append((pk, missing_since))
+            elif status == MISSING:
+                missing.append((pk, missing_since))
+            else:
+                unknown.append(pk)
+
+        # Clearing a stale missing_since is always safe -- the file is
+        # demonstrably there -- so it happens even for a blocked root.
+        reappeared = [pk for pk, missing_since in present if missing_since is not None]
+        if reappeared:
+            summary['cleared'] += model.objects.filter(pk__in=reappeared).update(missing_since=None)
+
+        if unknown:
+            summary['unknown'] += len(unknown)
+            message = (
+                f"{len(unknown)} {label} file(s) under '{root}' couldn't be checked (permission or "
+                f"I/O error -- possibly a failing disk). They were left alone, not marked missing."
+            )
+            settings.LOGGER.error(f"removal pass: {message}")
+            alert_once(f'{ALERT_SOURCE}.unreadable_files', f"'{root}'", message)
+
+        # Only rows that weren't already marked count: this is about a
+        # sudden disappearance. Rows marked on an earlier pass (or by
+        # confirm_removed_files) carry on through the grace period.
+        newly_missing = [pk for pk, missing_since in missing if missing_since is None]
+        threshold_hit = (
+            len(newly_missing) >= settings.REMOVAL_BLOCK_MIN_COUNT
+            and len(newly_missing) > settings.REMOVAL_BLOCK_FRACTION * len(rows)
+        )
+        if threshold_hit:
+            reason = f'{len(newly_missing)} of {len(rows)} files newly missing at once'
+            summary['skipped_roots'][root] = reason
+            message = (
+                f"{len(newly_missing)} of the {len(rows)} {label}s tracked under '{root}' went "
+                f"missing at once -- more than {settings.REMOVAL_BLOCK_FRACTION:.0%}, which looks like "
+                f"the wrong disk or an emptied folder rather than a cleanup. Nothing under it will be "
+                f"marked missing or deleted while this lasts. If they really were removed on purpose, "
+                f"run: manage.py confirm_removed_files --root '{root}'"
+            )
+            settings.LOGGER.error(f"removal pass: {message}")
+            alert_once(f'{ALERT_SOURCE}.mass_missing', f"'{root}'", message)
+            continue
+
+        if newly_missing:
+            summary['marked'] += model.objects.filter(pk__in=newly_missing).update(missing_since=now)
+            if len(newly_missing) >= settings.REMOVAL_WARN_COUNT:
+                deadline = timezone.localtime(now + grace).strftime('%Y-%m-%d %H:%M %Z')
+                message = (
+                    f"{len(newly_missing)} {label}s under '{root}' went missing in one pass. They'll "
+                    f"be deleted from the database (with their faces) after {deadline} unless they "
+                    f"reappear inside the library before then."
+                )
+                settings.LOGGER.warning(f"removal pass: {message}")
+                common.log_error(f'{ALERT_SOURCE}.large_batch_missing', message)
+
+        expired = [
+            pk for pk, missing_since in missing
+            if missing_since is not None and now - missing_since >= grace
+        ]
+        # Per-instance delete(), not a queryset delete, so ImageFile/
+        # VideoFile.delete()'s overrides clean up thumbnails and each
+        # Face's own thumbnail file.
+        for obj in model.objects.filter(pk__in=expired).iterator():
+            obj.delete()
+            summary['deleted'] += 1
+
+    return summary

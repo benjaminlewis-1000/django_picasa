@@ -974,6 +974,28 @@ LVFACE_ENCODING_ENABLED = True
 # within a day. See CLAUDE.md's 2026-10-05 incident write-up.
 MISSING_FILE_GRACE_PERIOD = timedelta(hours=24)
 
+# Guards on that same removal pass (filepopulator/removal_guard.py),
+# added 2026-12-20. Every library root lives on one disk (/dev/sdb at
+# /mnt/data); if it ever fails to mount, Docker hands the container
+# empty directories and, without these, every photo/video row -- and
+# every tagged Face -- would be deleted 24h later.
+#   - A root that's missing, unreadable, or empty: its rows aren't
+#     touched at all.
+#   - More than REMOVAL_BLOCK_FRACTION of a root's rows going missing in
+#     one pass (and at least REMOVAL_BLOCK_MIN_COUNT of them): looks like
+#     the wrong disk or a wiped folder, not a cleanup -- also untouched.
+#     Moves inside the library never count here: the removal pass only
+#     runs right after a complete scan, which has already re-pointed
+#     moved rows at their new paths.
+#   - REMOVAL_WARN_COUNT or more rows newly going missing in one pass:
+#     not blocked, just one ApplicationError saying when they'll go.
+# For a genuine large deletion the guards block, manage.py
+# confirm_removed_files --root <path> deletes the confirmed-missing rows
+# under that root directly.
+REMOVAL_BLOCK_FRACTION = 0.5
+REMOVAL_BLOCK_MIN_COUNT = 50
+REMOVAL_WARN_COUNT = 500
+
 # api/upload_views.py -- authenticated user-facing upload endpoint.
 # Deliberately generous defaults (easy to lower later once real usage
 # patterns are known) rather than a tight guess now that could block a

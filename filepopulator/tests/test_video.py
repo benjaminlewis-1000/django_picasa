@@ -759,14 +759,14 @@ class DeleteRemovedVideosTests(TestCase):
         create_video_file(staying_path)
 
         os.remove(gone_path)
-        delete_removed_videos()
+        delete_removed_videos(roots=[tempfile.gettempdir()])
         self.assertTrue(VideoFile.objects.filter(filename=gone_path).exists())
         self.assertIsNotNone(VideoFile.objects.get(filename=gone_path).missing_since)
 
         VideoFile.objects.filter(filename=gone_path).update(
             missing_since=timezone.now() - settings.MISSING_FILE_GRACE_PERIOD - timedelta(minutes=1)
         )
-        delete_removed_videos()
+        delete_removed_videos(roots=[tempfile.gettempdir()])
 
         self.assertFalse(VideoFile.objects.filter(filename=gone_path).exists())
         self.assertTrue(VideoFile.objects.filter(filename=staying_path).exists())
@@ -779,7 +779,7 @@ class DeleteRemovedVideosTests(TestCase):
         VideoFile.objects.filter(filename=gone_path).update(
             missing_since=timezone.now() - timedelta(hours=1)
         )
-        delete_removed_videos()
+        delete_removed_videos(roots=[tempfile.gettempdir()])
 
         self.assertTrue(VideoFile.objects.filter(filename=gone_path).exists())
 
@@ -788,7 +788,7 @@ class DeleteRemovedVideosTests(TestCase):
         create_video_file(path)
         VideoFile.objects.filter(filename=path).update(missing_since=timezone.now())
 
-        delete_removed_videos()
+        delete_removed_videos(roots=[tempfile.gettempdir()])
 
         self.assertIsNone(VideoFile.objects.get(filename=path).missing_since)
 
@@ -813,7 +813,7 @@ class DeleteRemovedVideosTests(TestCase):
         VideoFile.objects.filter(pk=video.pk).update(
             missing_since=timezone.now() - settings.MISSING_FILE_GRACE_PERIOD - timedelta(minutes=1)
         )
-        delete_removed_videos()
+        delete_removed_videos(roots=[tempfile.gettempdir()])
 
         self.assertFalse(VideoFile.objects.filter(pk=video.pk).exists())
         self.assertFalse(Face.objects.filter(pk=face.pk).exists())

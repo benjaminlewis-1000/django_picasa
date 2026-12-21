@@ -424,10 +424,13 @@ def add_videos_from_root_dir(root_dirs):
     root -- matches add_from_root_dir()'s own locking, own distinct
     lock name so the two ingestion pipelines never contend with each
     other."""
+    # Returns True once the whole scan has run (see add_from_root_dir()
+    # for why load_videos_into_db() cares), False if another run holds
+    # the lock.
     with common.advisory_lock('filepopulator.add_videos_from_root_dir') as acquired:
         if not acquired:
             print("Locked!")
-            return
+            return False
 
         actual_file_list = []
         for root_dir in root_dirs:
@@ -453,7 +456,11 @@ def add_videos_from_root_dir(root_dirs):
                     f"tracked under it -- possible unmounted/unreachable source."
                 )
                 settings.LOGGER.error(f"add_videos_from_root_dir: {message}")
-                common.log_error('filepopulator.video_scripts.add_videos_from_root_dir', message)
+                from .removal_guard import alert_once
+                alert_once(
+                    'filepopulator.video_scripts.add_videos_from_root_dir',
+                    f"Scan of {root_dir} found 0 ", message,
+                )
 
         db_file_list = list(VideoFile.objects.values_list('filename', flat=True))
 
@@ -485,8 +492,10 @@ def add_videos_from_root_dir(root_dirs):
                 print(f"{filename} was not processed. {e}")
                 _record_video_failure(filename, str(e))
 
+        return True
 
-def delete_removed_videos():
+
+def delete_removed_videos(roots=None):
     """Mirrors scripts.py's delete_removed_photos() -- a VideoFile row
     for a file that's since vanished from disk (moved, renamed outside
     this app, deleted) isn't cleaned up by add_videos_from_root_dir()
@@ -502,20 +511,15 @@ def delete_removed_videos():
     settings.MISSING_FILE_GRACE_PERIOD for why (the same real incident
     that motivated the image-side equivalent, 2026-10-05: a bulk move
     raced this, permanently losing rows -- and their tagged Face rows --
-    before a later scan's own move-detection ever got a chance to run)."""
-    now = timezone.now()
-    for video in VideoFile.objects.all():
-        if not os.path.isfile(video.filename):
-            if video.missing_since is None:
-                # .update(), not .save() -- matches the image-side
-                # equivalent's own reasoning (avoid any save()-triggered
-                # side effects on a row whose file doesn't exist), even
-                # though VideoFile has no custom save() override today.
-                VideoFile.objects.filter(pk=video.pk).update(missing_since=now)
-            elif now - video.missing_since >= settings.MISSING_FILE_GRACE_PERIOD:
-                video.delete()
-        elif video.missing_since is not None:
-            VideoFile.objects.filter(pk=video.pk).update(missing_since=None)
+    before a later scan's own move-detection ever got a chance to run).
+
+    Missing/empty roots, mass disappearances and unreadable files are
+    guarded against in removal_guard.run_removal_pass() (audit item H1,
+    2026-12-20); rows outside every configured root are left alone."""
+    from .removal_guard import run_removal_pass, video_roots
+    if roots is None:
+        roots = video_roots()
+    return run_removal_pass(VideoFile, roots, label="video")
 
 
 # Phase 5 (transcode pipeline), added 2026-10-15 -- targeting a

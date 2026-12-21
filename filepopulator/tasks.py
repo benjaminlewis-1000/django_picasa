@@ -49,13 +49,32 @@ def load_images_into_db():
     # (e.g. a newly-acquired relative's archive) with zero further
     # scheduling changes. See filepopulator/models.py's PhotoCollection
     # for the full design.
-    from .models import PhotoCollection
+    #
+    # The removal pass runs inside the same lock, and only after every
+    # root's scan completed (2026-12-20, audit item H1). It used to run
+    # unconditionally afterward -- including when another run held the
+    # lock and this one's scan was skipped entirely -- so a big move
+    # could be checked before the scan had seen the files at their new
+    # paths, marking them missing. The lock is reentrant within this
+    # session, so add_from_root_dir()'s own acquisition still succeeds.
+    from .removal_guard import image_roots
+    roots = image_roots()
     print("Loading images into database...")
-    for collection in PhotoCollection.objects.all():
-        add_from_root_dir(collection.root_directory)
-    print("Finished adding photos")
-    delete_removed_photos()
-    print("Done! Finished removing photos that aren't there.")
+    with advisory_lock('filepopulator.add_from_root_dir') as acquired:
+        if not acquired:
+            print("Another photo scan is running; skipping this one.")
+            return
+        # A list, not a generator, so every root is scanned even if an
+        # earlier one fails.
+        completed = [add_from_root_dir(root) for root in roots]
+        print("Finished adding photos")
+        if all(completed):
+            delete_removed_photos(roots)
+            print("Done! Finished removing photos that aren't there.")
+        else:
+            settings.LOGGER.warning(
+                "load_images_into_db: a root's scan didn't complete; skipping the removal pass this run."
+            )
     # update_dirs_datetime()
 
     # TODO: Check duplicates
@@ -75,16 +94,25 @@ def load_videos_into_db():
     # settings, 2026-10-21, same motivation as load_images_into_db()
     # above: a new root shouldn't need a code deploy. See
     # filepopulator/models.py's PhotoCollection for the full design.
-    from .models import PhotoCollection
+    #
+    # Removal pass inside the same lock, only after a complete scan --
+    # see load_images_into_db() for why.
+    from .removal_guard import video_roots
+    roots = video_roots()
     print("Loading videos into database...")
-    roots = []
-    for collection in PhotoCollection.objects.all():
-        roots.append(collection.root_directory)
-        roots.extend(collection.extra_video_roots or [])
-    add_videos_from_root_dir(roots)
-    print("Finished adding videos")
-    delete_removed_videos()
-    print("Done! Finished removing videos that aren't there.")
+    with advisory_lock('filepopulator.add_videos_from_root_dir') as acquired:
+        if not acquired:
+            print("Another video scan is running; skipping this one.")
+            return
+        completed = add_videos_from_root_dir(roots)
+        print("Finished adding videos")
+        if completed:
+            delete_removed_videos(roots)
+            print("Done! Finished removing videos that aren't there.")
+        else:
+            settings.LOGGER.warning(
+                "load_videos_into_db: the scan didn't complete; skipping the removal pass this run."
+            )
 
 @shared_task(ignore_result=True, name='filepopulator.check_mod_dates')
 def check_mod_dates():

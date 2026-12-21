@@ -618,10 +618,15 @@ def add_from_root_dir(root_dir):
     # ("Locked!" then return) with no alerting. An advisory lock is tied
     # to the database session, so it can't be left stale that way -- it
     # releases automatically the moment the holding connection drops.
+    # Returns True only if the walk and the new-file pass ran to the end
+    # (individual files failing to ingest don't count against that) --
+    # load_images_into_db() only runs the removal pass after a complete
+    # scan, so a moved file has already been re-pointed at its new path
+    # before anything checks whether its old path is gone.
     with common.advisory_lock('filepopulator.add_from_root_dir') as acquired:
         if not acquired:
             print("Locked!")
-            return
+            return False
 
         count = 0
 
@@ -701,7 +706,9 @@ def add_from_root_dir(root_dir):
                     f"tracked under it -- possible unmounted/unreachable source."
                 )
                 settings.LOGGER.error(f"add_from_root_dir: {message}")
-                common.log_error('filepopulator.scripts.add_from_root_dir', message)
+                # Once per outage, not once every 10-minute run.
+                from .removal_guard import alert_once
+                alert_once('filepopulator.scripts.add_from_root_dir', f"Scan of {root_dir} found 0 ", message)
 
             for filename in new_files:
                 try:
@@ -713,13 +720,14 @@ def add_from_root_dir(root_dir):
                     print(traceback.format_exc())
 
             print("Processed new_files")
+            return True
 
         except Exception as e:
             stack_trace = traceback.format_exc()
             settings.LOGGER.error(type(e).__name__)
             settings.LOGGER.error(e)
-            settings.LOGGER.error(cur_file)
-            settings.LOGGER.error(stack_trace) 
+            settings.LOGGER.error(stack_trace)
+            return False
         finally:
             print("Finished adding from root!")
 
@@ -771,35 +779,22 @@ def check_file_mods():
     finally:
         print("Finished checking file mod times!")
 
-def delete_removed_photos():
+def delete_removed_photos(roots=None):
     # Doesn't delete a row the first time its file is found missing --
     # see ImageFile.missing_since's own comment and
     # settings.MISSING_FILE_GRACE_PERIOD for why (a real incident,
     # 2026-10-05: a bulk move raced this, permanently losing rows -- and
     # their tagged Face rows -- before a later scan's own move-detection
-    # ever got a chance to run).
-    all_photos = ImageFile.objects.all()
-    now = timezone.now()
-
-    for each_photo in all_photos:
-        filepath = each_photo.filename
-        if not os.path.isfile(filepath):
-            if each_photo.missing_since is None:
-                # .update(), not .save() -- save() unconditionally
-                # re-decodes the image (ImageFile.save()'s own
-                # _init_image() call) when self.image isn't already
-                # populated on this instance, which would crash trying
-                # to open a file that -- the whole reason we're here --
-                # no longer exists.
-                ImageFile.objects.filter(pk=each_photo.pk).update(missing_since=now)
-            elif now - each_photo.missing_since >= settings.MISSING_FILE_GRACE_PERIOD:
-                each_photo.delete()
-        elif each_photo.missing_since is not None:
-            # Reappeared (or was never really gone -- e.g. a transiently
-            # unmounted drive) before the grace period elapsed.
-            ImageFile.objects.filter(pk=each_photo.pk).update(missing_since=None)
-
-    # ImageFile.objects.all().delete()
+    # ever got a chance to run). Missing/empty roots, mass
+    # disappearances and unreadable files are guarded against in
+    # removal_guard.run_removal_pass() (audit item H1, 2026-12-20).
+    # missing_since is only ever written with .update(), never .save():
+    # ImageFile.save() re-decodes the image, which would crash on a file
+    # that no longer exists.
+    from .removal_guard import image_roots, run_removal_pass
+    if roots is None:
+        roots = image_roots()
+    return run_removal_pass(ImageFile, roots, label="photo")
 
 def update_dirs_datetime():
 
