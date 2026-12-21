@@ -1080,7 +1080,17 @@ else:
 SOFT_IGNORE_NAME = '.ignore'
 IGNORED_NAMES=[BLANK_FACE_NAME, SOFT_IGNORE_NAME, '.realignore', '.jessicatodo', '.cutler_tbd']
 CLASSIFY_MODEL_PATH = '/code/face_manager/face_classifier/models'
-DEFAULT_RESOLUTION_HEIGHT = 2160 # For 4k screens
+# KeyedImageView's slideshow/rotation_preview size. ?width=/?height= pick
+# a different box; the photo is fit inside it (upscaling allowed). The
+# result never exceeds a 4K screen's worth of pixels in either
+# orientation (2026-12-20): before, ?height= was unbounded, so a huge value
+# returned full-resolution originals to anyone with the public slideshow
+# key, or allocated a multi-GB image and killed the worker; ?height=0
+# fell through to the unresized original.
+DEFAULT_RESOLUTION_WIDTH = 3840
+DEFAULT_RESOLUTION_HEIGHT = 2160
+MAX_RENDER_LONG_EDGE = 3840
+MAX_RENDER_PIXELS = 3840 * 2160
 DEFAULT_AUTO_FIELD = 'django.db.models.AutoField'
 APPEND_SLASH=True # Allow URLs to append a trailing slash
 

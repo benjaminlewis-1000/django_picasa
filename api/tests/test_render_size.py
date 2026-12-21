@@ -1,0 +1,111 @@
+"""KeyedImageView output size cap (2026-12-20).
+
+?height= used to be unbounded and upscaled to whatever was asked, so
+anyone with the public slideshow key could pull full-resolution originals
+(or allocate a multi-GB image and kill the worker), and ?height=0 fell
+through to the unresized original. Output now fits the requested box but
+never exceeds a 4K screen's worth of pixels in either orientation.
+
+Run with: manage.py test api.tests.test_render_size
+"""
+from io import BytesIO
+from unittest import mock
+
+from django.conf import settings
+from django.core.cache import cache
+from PIL import Image
+from rest_framework import status
+from rest_framework.test import APIClient
+
+from api.tests import ApiTestCase
+from api.views import _render_size, _slideshow_current_sig
+
+LONG = settings.MAX_RENDER_LONG_EDGE
+PIXELS = settings.MAX_RENDER_PIXELS
+
+
+class RenderSizeTests(ApiTestCase):
+
+    def assert_within_caps(self, size):
+        self.assertLessEqual(max(size), LONG, size)
+        self.assertLessEqual(size[0] * size[1], PIXELS, size)
+
+    def test_default_box_is_a_4k_landscape_screen(self):
+        box = (settings.DEFAULT_RESOLUTION_WIDTH, settings.DEFAULT_RESOLUTION_HEIGHT)
+        self.assertEqual(_render_size(4032, 3024, *box), (2880, 2160))  # 4:3, same as before
+        self.assertEqual(_render_size(1920, 1080, *box), (3840, 2160))  # 16:9, same as before
+        self.assertEqual(_render_size(3024, 4032, *box), (1620, 2160))  # portrait, same as before
+        self.assertEqual(_render_size(8000, 2000, *box), (3840, 960))   # panorama: was 8640 wide
+
+    def test_small_images_are_still_upscaled_to_fit(self):
+        self.assertEqual(_render_size(640, 480, 3840, 2160), (2880, 2160))
+
+    def test_huge_requests_are_capped(self):
+        for w, h in ((4032, 3024), (3024, 4032), (10000, 1000), (1000, 10000), (500, 500)):
+            self.assert_within_caps(_render_size(w, h, 100000, 100000))
+
+    def test_portrait_screen_box_is_allowed(self):
+        self.assertEqual(_render_size(3024, 4032, 2160, 3840), (2160, 2880))
+
+    def test_face_types_stay_700_tall_but_capped(self):
+        self.assertEqual(_render_size(4032, 3024, float('inf'), 700), (933, 700))
+        self.assertEqual(_render_size(10000, 1000, float('inf'), 700), (3840, 384))
+
+
+class KeyedImageSizeCapTests(ApiTestCase):
+    """End to end through KeyedImageView, with the decoded photo mocked to
+    a real-camera size so the output size is meaningful."""
+
+    def setUp(self):
+        super().setUp()
+        cache.clear()
+        self.image = self.make_image()
+
+    def _get(self, query, client=None, w=4032, h=3024):
+        photo = Image.new('RGB', (w, h), (10, 120, 200))
+        with mock.patch('api.views.common.open_img_oriented', return_value=photo):
+            return (client or self.client).get(
+                f"/api/keyed_image/slideshow/?id={self.image.id}{query}"
+            )
+
+    def _size(self, resp):
+        self.assertEqual(resp.status_code, status.HTTP_200_OK, resp.content[:200])
+        return Image.open(BytesIO(resp.content)).size
+
+    def test_default_is_unchanged_for_a_normal_photo(self):
+        self.assertEqual(self._size(self._get('')), (2880, 2160))
+
+    def test_oversized_height_is_capped(self):
+        size = self._size(self._get('&height=5000'))
+        self.assertLessEqual(max(size), LONG)
+        self.assertLessEqual(size[0] * size[1], PIXELS)
+
+    def test_width_parameter_is_honored(self):
+        self.assertEqual(self._size(self._get('&width=1920')), (1920, 1440))
+
+    def test_portrait_screen_request(self):
+        self.assertEqual(self._size(self._get('&width=2160&height=3840', w=3024, h=4032)), (2160, 2880))
+
+    def test_bad_sizes_are_rejected_not_served_full_size(self):
+        for query in ('&height=0', '&height=-5', '&height=abc', '&width=0', '&width=1.5'):
+            resp = self._get(query)
+            self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND, query)
+            self.assertNotEqual(resp.get('Content-Type'), 'image/jpeg', query)
+
+    def test_cap_applies_to_the_public_sig_path(self):
+        sig = _slideshow_current_sig('image', self.image.id)
+        size = self._size(self._get(f'&sig={sig}&height=5000', client=APIClient()))
+        self.assertLessEqual(max(size), LONG)
+        self.assertLessEqual(size[0] * size[1], PIXELS)
+
+    def test_full_small_is_served_at_its_own_size(self):
+        resp = self.client.get(f"/api/keyed_image/full_small/?id={self.image.id}")
+        expected = Image.open(self.image.thumbnail_small.path).size
+        self.assertEqual(self._size(resp), expected)
+
+    def test_face_source_is_still_700_tall(self):
+        face = self.make_face(self.image)
+        photo = Image.new('RGB', (4032, 3024))
+        with mock.patch('api.views.common.open_img_oriented', return_value=photo):
+            resp = self.client.get(f"/api/keyed_image/face_source/?id={face.id}")
+        self.assertEqual(self._size(resp), (933, 700))

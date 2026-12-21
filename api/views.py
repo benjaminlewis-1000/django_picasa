@@ -56,6 +56,7 @@ from datetime import datetime, timedelta
 import hashlib
 import hmac
 import json
+import math
 import numpy as np
 import mimetypes
 import os
@@ -1784,6 +1785,42 @@ def _extract_video_face_frame_fast(face):
         return None
 
 
+def _requested_render_box(params):
+    """(width, height) box for KeyedImageView's slideshow/rotation_preview
+    types: ?width= / ?height= if given (positive whole numbers), otherwise
+    a 4K landscape screen. Raises ValueError for anything else."""
+    def parse(name, default):
+        if name not in params:
+            return default
+        value = int(params[name])
+        if value <= 0:
+            raise ValueError(name)
+        return value
+    return (
+        parse('width', settings.DEFAULT_RESOLUTION_WIDTH),
+        parse('height', settings.DEFAULT_RESOLUTION_HEIGHT),
+    )
+
+
+def _render_size(w, h, box_w, box_h):
+    """The largest w:h size that fits inside box_w x box_h (upscaling
+    allowed), capped at a 4K screen's worth of pixels in either
+    orientation: long edge <= MAX_RENDER_LONG_EDGE and area <=
+    MAX_RENDER_PIXELS. Floored, so the caps hold exactly."""
+    scale = min(
+        box_w / w,
+        box_h / h,
+        settings.MAX_RENDER_LONG_EDGE / max(w, h),
+        math.sqrt(settings.MAX_RENDER_PIXELS / (w * h)),
+    )
+    # The epsilon keeps float error (3840/4032*4032 = 3839.9999...) from
+    # flooring a whole number down by one.
+    return (
+        max(1, math.floor(w * scale + 1e-6)),
+        max(1, math.floor(h * scale + 1e-6)),
+    )
+
+
 class KeyedImageView(APIView):
 
     permission_classes = [AllowAny]
@@ -1860,6 +1897,15 @@ class KeyedImageView(APIView):
         if not image_type in valid_types:
             return err_404('You did not provide a valid type.')
 
+        # The box the output is fit into; None means "don't resize"
+        # (full_small, an already-small thumbnail). See _render_size().
+        box = None
+        if image_type in ('slideshow', 'rotation_preview'):
+            try:
+                box = _requested_render_box(params)
+            except ValueError:
+                return err_404('width and height must be positive whole numbers.')
+
         if 'id' not in params.keys():
             return err_404('ID key not passed as parameter.')
         else:
@@ -1923,8 +1969,7 @@ class KeyedImageView(APIView):
             if image_type == 'face_highlight':
                 person = getAndCheckID('person', id_key)
                 image = person.highlight_img
-                height = 700
-                width = 1920 / 1080 * height
+                box = (math.inf, 700)  # 700px tall, width follows the aspect ratio
             elif image_type == 'face_array':
                 face = getAndCheckID('face', id_key)
                 # face_thumbnail is a pre-generated, pre-cropped square
@@ -1962,8 +2007,7 @@ class KeyedImageView(APIView):
                 return _set_image_cache_headers(response, image_type)
             elif image_type == 'face_source':
                 face = getAndCheckID('face', id_key)
-                height = 700
-                width = 1920 / 1080 * height
+                box = (math.inf, 700)  # 700px tall, width follows the aspect ratio
                 if face.source_video_file_id is not None:
                     # No stored full-context image exists for a video-
                     # sourced face (unlike an image-sourced one, where the
@@ -1977,12 +2021,6 @@ class KeyedImageView(APIView):
             elif image_type == 'slideshow':
                 img_obj = getAndCheckID('image', id_key)
                 image = img_obj.filename
-                if 'height' in params.keys():
-                    height = int(params['height'])
-                else:
-                    height = settings.DEFAULT_RESOLUTION_HEIGHT
-
-                width = 1920 / 1080 * height
             elif image_type == 'full_small':
                 img_obj = getAndCheckID('image', id_key)
                 image = img_obj.thumbnail_small
@@ -1991,11 +2029,6 @@ class KeyedImageView(APIView):
                 if img_obj.proposed_rotation_degrees is None:
                     return err_404('This image has no proposed_rotation_degrees.')
                 image = img_obj.filename
-                if 'height' in params.keys():
-                    height = int(params['height'])
-                else:
-                    height = settings.DEFAULT_RESOLUTION_HEIGHT
-                width = 1920 / 1080 * height
 
         except:
             return err_404(f'Bad id for object of type {image_type}')
@@ -2066,23 +2099,14 @@ class KeyedImageView(APIView):
                 # image (open_img_oriented already applied it above).
                 image = common.apply_additional_rotation(image, img_obj.proposed_rotation_degrees)
 
-        # Resize image. Allow for upsampling now.
+        # Resize (upsampling allowed), never past a 4K screen's worth of
+        # pixels. A failed resize is an error, not a silent fallback to
+        # the full-size original.
         w, h = image.size[:2]
-
-        try:
-            width = int(w / h * height)
-
-            try:
-                # image.thumbnail( (width, height), Image.ANTIALIAS)
-                if width > w : # Upsampling
-                    image = image.resize( (width, height) )
-                else:
-                    image = image.resize( (width, height), resample=Image.Resampling.BICUBIC)
-            except:
-                pass
-
-        except:
-            pass
+        if box is not None:
+            target = _render_size(w, h, *box)
+            if target != (w, h):
+                image = image.resize(target, resample=Image.Resampling.BICUBIC)
 
         # Unverified-faces modal ("R" send-to-other-person aside) wants a
         # box drawn around the specific face being reviewed, not just the
@@ -2092,10 +2116,7 @@ class KeyedImageView(APIView):
         # face.box_left/top/right/bottom are stored in the *original*
         # (pre-resize) image's pixel space, so they need scaling by
         # however much the image actually ended up resized - computed
-        # from the real before/after sizes rather than trusting the
-        # `height`/`width` locals above, since the resize try/except just
-        # above can silently leave `image` at its original size on
-        # failure (in which case this correctly computes a scale of 1).
+        # from the real before/after sizes (w, h vs. image.size).
         if image_type == 'face_source' and params.get('highlight_box', '').lower() == 'true':
             if image.mode != 'RGB':
                 image = image.convert('RGB')
