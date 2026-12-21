@@ -61,14 +61,15 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
     after the 2026-11-06 deploy triggered a full backlog re-scan, before anyone had gotten to it
     yet). Live `rotation_scan_state` counts as of 2026-11-10: 10 `confirmed`, 86
     `dismissed_not_rotated`, 4,628 `flagged` (still awaiting review), 269,623 `not_scanned`.
-  - **Self-healing celery worker supervisor, half-deployed.** `common.check_schema_freshness`
-    (detects a long-running worker's in-memory models falling behind the live DB schema, raises
-    WorkerShutdown) is live and scheduled. The actual supervisor that would relaunch the worker
-    afterward (`dockerize/supervise_celery_worker.py`, wrapping the worker launch in
-    `startup.sh`) is built and tested but NOT yet live in production -- `startup.sh` is a
-    single-file bind mount, so picking it up needs a full `docker compose up -d --force-recreate
-    picasa`, deliberately deferred since it would kill every current foreground job (the kps
-    backfill, training run, etc.). Needs a deliberate quiet moment to actually flip on.
+  - **DONE (2026-12-20): self-healing celery worker supervisor is live.** The 2026-12-20
+    `docker compose up -d --force-recreate` (for the localhost port binds and log caps) picked
+    up the current `startup.sh`, so the worker now runs under `dockerize/supervise_celery_worker.py`
+    and `common.check_schema_freshness`'s WorkerShutdown gets relaunched automatically.
+    Practical upshot for deploys: a warm `kill -TERM <celery worker main pid>` is now enough to
+    restart the worker onto new code -- the supervisor relaunches it ~5s after it exits (note
+    the 5-restarts-in-10-minutes cap). The supervisor's own command line contains
+    `celery -A picasa worker`, so don't mistake it for a stale worker when checking `ps` start
+    times after a restart.
   - **Error-to-video linking feature (tie `ApplicationError` rows to their source `VideoFile`,
     human-dismiss-with-resolution-status design) -- fully designed through several rounds of user
     feedback this session, never explicitly approved to build.** No schema change made yet,
