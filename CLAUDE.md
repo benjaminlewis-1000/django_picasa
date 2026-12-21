@@ -23,6 +23,19 @@ only buried in a session's own narrative further down.** Full detail/context for
 the dated write-up elsewhere in this file (search for a distinctive word from the bullet).
 
 **Open questions / follow-ups:**
+- **TODO (2026-12-20): wire "confirm these deletions" into the frontend.** The removal-pass
+  guard (`filepopulator/removal_guard.py`) holds off on deleting rows when a root is missing/
+  empty, when more than half of a root vanishes, or when `REMOVAL_CONFIRM_COUNT` (500)+ files go
+  missing in one pass, and raises a `filepopulator.removal_guard.mass_missing` /
+  `.root_unavailable` `ApplicationError` naming the folders involved. Today the only way to
+  confirm is `docker exec picasa_api python manage.py confirm_removed_files --root '<folder>'`
+  (report only; add `--yes` to delete -- paths are container paths: `/photos`,
+  `/lewis_parents`, `/videos/...`). Wanted: a frontend action on that alert that shows the
+  report (rows, faces, tagged faces) and confirms. Likely shape: mirror the heartbeat alert's
+  opt-in dismiss action (`ApplicationErrorViewSet.dismiss()` + `clear_heartbeat`) -- a
+  structured field on the alert for the folder (like `related_heartbeat_task_name`, so not parsed
+  from the message; a schema change, plan first), a GET for the report, and a
+  `confirm_removal` dismiss option that runs the command's logic.
 - **Session status snapshot (2026-11-09/10) -- several threads in progress at once, noted here so
   they're not lost.** Search "box clamping without kps consistency" and "centroid check, not
   per-point" for the full write-ups behind the constraint-related items below.

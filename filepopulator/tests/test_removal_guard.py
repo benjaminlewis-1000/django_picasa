@@ -193,23 +193,66 @@ class RemovalPassGuardTests(_RootFixture, TestCase):
         self.assertEqual(ImageFile.objects.count(), 4)
         self.assertEqual(ApplicationError.objects.count(), 0)
 
-    @override_settings(REMOVAL_WARN_COUNT=3, REMOVAL_BLOCK_MIN_COUNT=50)
-    def test_large_batch_is_marked_but_warned_about(self):
+    def _big_batch_in_subfolder(self, n_total=10, n_gone=4):
         root = self.make_root()
-        paths = self.make_rows(root, 10)
-        for p in paths[:4]:
+        sub = os.path.join(root, 'Old trip')
+        os.makedirs(sub)
+        keep = self.make_rows(root, n_total - n_gone)
+        gone = self.make_rows(sub, n_gone)
+        for p in gone:
             os.remove(p)
+        return root, sub, keep, gone
 
+    @override_settings(REMOVAL_CONFIRM_COUNT=3, REMOVAL_BLOCK_MIN_COUNT=50)
+    def test_large_batch_waits_for_confirmation(self):
+        # Under half the root, so not a "bad disk" -- but big enough that
+        # a human has to confirm it rather than it going by default.
+        root, sub, keep, gone = self._big_batch_in_subfolder()
+
+        for _ in range(2):
+            summary = delete_removed_photos(roots=[root])
+            self.assertIn(root, summary['skipped_roots'])
+            self.assertEqual(ImageFile.objects.filter(missing_since__isnull=False).count(), 0)
+
+        error = ApplicationError.objects.get()  # once, not once per pass
+        self.assertEqual(error.source, 'filepopulator.removal_guard.mass_missing')
+        self.assertIn('needs a human to confirm', error.message)
+        self.assertIn(f'{sub} (4)', error.message)  # says which folder
+        self.assertIn('confirm_removed_files', error.message)
+
+    @override_settings(REMOVAL_CONFIRM_COUNT=3, REMOVAL_BLOCK_MIN_COUNT=50)
+    def test_confirming_the_batch_removes_it_and_unblocks_the_root(self):
+        root, sub, keep, gone = self._big_batch_in_subfolder()
         delete_removed_photos(roots=[root])
 
+        call_command('confirm_removed_files', '--root', sub, '--yes', stdout=StringIO())
+
+        self.assertFalse(ImageFile.objects.filter(filename__in=gone).exists())
+        self.assertEqual(ImageFile.objects.filter(filename__in=keep).count(), len(keep))
+        summary = delete_removed_photos(roots=[root])
+        self.assertEqual(summary['skipped_roots'], {})
+
+    @override_settings(REMOVAL_CONFIRM_COUNT=3, REMOVAL_BLOCK_MIN_COUNT=50)
+    def test_a_batch_that_comes_back_resolves_itself(self):
+        # e.g. a slow copy-then-delete move between shares: blocked while
+        # the copies aren't there yet, fine once they are.
+        root, sub, keep, gone = self._big_batch_in_subfolder()
+        delete_removed_photos(roots=[root])
+        for p in gone:
+            open(p, 'w').close()
+
+        summary = delete_removed_photos(roots=[root])
+
+        self.assertEqual(summary['skipped_roots'], {})
+        self.assertEqual(ImageFile.objects.count(), 10)
+        self.assertEqual(ImageFile.objects.filter(missing_since__isnull=False).count(), 0)
+
+    @override_settings(REMOVAL_CONFIRM_COUNT=5, REMOVAL_BLOCK_MIN_COUNT=50)
+    def test_batches_under_the_confirm_count_go_through_normally(self):
+        root, sub, keep, gone = self._big_batch_in_subfolder(n_total=10, n_gone=4)
+        delete_removed_photos(roots=[root])
         self.assertEqual(ImageFile.objects.filter(missing_since__isnull=False).count(), 4)
-        error = ApplicationError.objects.get()
-        self.assertEqual(error.source, 'filepopulator.removal_guard.large_batch_missing')
-        self.assertIn('4 photos', error.message)
-
-        # The same rows on the next pass aren't "new" -- no second warning.
-        delete_removed_photos(roots=[root])
-        self.assertEqual(ApplicationError.objects.count(), 1)
+        self.assertEqual(ApplicationError.objects.count(), 0)
 
     def test_unreadable_files_are_left_alone(self):
         root = self.make_root()

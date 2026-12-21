@@ -10,9 +10,11 @@ deleted every row and every tagged Face a day later.
 The rules, per configured root:
 1. The root must exist, be readable and not be empty -- otherwise none
    of its rows are touched.
-2. If more than settings.REMOVAL_BLOCK_FRACTION of its rows go missing
-   in one pass (and at least REMOVAL_BLOCK_MIN_COUNT), nothing under it
-   is marked or deleted. Moves don't count toward this: the scheduled task
+2. If settings.REMOVAL_CONFIRM_COUNT or more of its rows go missing in
+   one pass, or more than REMOVAL_BLOCK_FRACTION of them (and at least
+   REMOVAL_BLOCK_MIN_COUNT), nothing under it is marked or deleted until
+   a human confirms (confirm_removed_files) or the files come back.
+   Moves don't count toward this: the scheduled task
    only runs the pass right after a complete scan, by which point
    create_image_file()/create_video_file() have already re-pointed a
    moved row at its new path.
@@ -98,6 +100,20 @@ def video_roots():
     return roots
 
 
+def _top_folders(paths, limit=3):
+    """'/a/b (520), /a/c (40)' -- where a batch of missing files lives,
+    so the alert says which folder to confirm."""
+    counts = {}
+    for path in paths:
+        folder = os.path.dirname(path)
+        counts[folder] = counts.get(folder, 0) + 1
+    top = sorted(counts.items(), key=lambda kv: -kv[1])[:limit]
+    text = ', '.join(f"{folder} ({n})" for folder, n in top)
+    if len(counts) > limit:
+        text += f", and {len(counts) - limit} other folder(s)"
+    return text
+
+
 def _normalize_roots(roots):
     # Longest first, so a nested root claims its own rows rather than
     # its parent.
@@ -168,12 +184,15 @@ def run_removal_pass(model, roots, *, label, now=None):
             continue
 
         present, missing, unknown = [], [], []
+        newly_missing_files = []
         for pk, filename, missing_since in rows:
             status = file_status(filename)
             if status == PRESENT:
                 present.append((pk, missing_since))
             elif status == MISSING:
                 missing.append((pk, missing_since))
+                if missing_since is None:
+                    newly_missing_files.append(filename)
             else:
                 unknown.append(pk)
 
@@ -193,22 +212,31 @@ def run_removal_pass(model, roots, *, label, now=None):
             alert_once(f'{ALERT_SOURCE}.unreadable_files', f"'{root}'", message)
 
         # Only rows that weren't already marked count: this is about a
-        # sudden disappearance. Rows marked on an earlier pass (or by
-        # confirm_removed_files) carry on through the grace period.
+        # sudden disappearance. Rows marked on an earlier pass carry on
+        # through the grace period.
         newly_missing = [pk for pk, missing_since in missing if missing_since is None]
-        threshold_hit = (
-            len(newly_missing) >= settings.REMOVAL_BLOCK_MIN_COUNT
-            and len(newly_missing) > settings.REMOVAL_BLOCK_FRACTION * len(rows)
+        n_new = len(newly_missing)
+        looks_like_bad_disk = (
+            n_new >= settings.REMOVAL_BLOCK_MIN_COUNT
+            and n_new > settings.REMOVAL_BLOCK_FRACTION * len(rows)
         )
-        if threshold_hit:
-            reason = f'{len(newly_missing)} of {len(rows)} files newly missing at once'
-            summary['skipped_roots'][root] = reason
+        needs_confirmation = n_new >= settings.REMOVAL_CONFIRM_COUNT
+        if looks_like_bad_disk or needs_confirmation:
+            summary['skipped_roots'][root] = f'{n_new} of {len(rows)} files newly missing at once'
+            if looks_like_bad_disk:
+                why = (
+                    f"more than {settings.REMOVAL_BLOCK_FRACTION:.0%} of them, which looks like the "
+                    f"wrong disk or an emptied folder"
+                )
+            else:
+                why = f"{settings.REMOVAL_CONFIRM_COUNT} or more at once needs a human to confirm it"
             message = (
-                f"{len(newly_missing)} of the {len(rows)} {label}s tracked under '{root}' went "
-                f"missing at once -- more than {settings.REMOVAL_BLOCK_FRACTION:.0%}, which looks like "
-                f"the wrong disk or an emptied folder rather than a cleanup. Nothing under it will be "
-                f"marked missing or deleted while this lasts. If they really were removed on purpose, "
-                f"run: manage.py confirm_removed_files --root '{root}'"
+                f"{n_new} of the {len(rows)} {label}s tracked under '{root}' went missing at once -- "
+                f"{why}. Nothing under it will be marked missing or deleted until you confirm, or the "
+                f"files come back (a move inside the library resolves itself on the next scan). Mostly "
+                f"under: {_top_folders(newly_missing_files)}. If they really were removed on purpose, "
+                f"run: manage.py confirm_removed_files --root '<folder>' (use one of the folders above, "
+                f"or '{root}' for all of them)."
             )
             settings.LOGGER.error(f"removal pass: {message}")
             alert_once(f'{ALERT_SOURCE}.mass_missing', f"'{root}'", message)
@@ -216,15 +244,6 @@ def run_removal_pass(model, roots, *, label, now=None):
 
         if newly_missing:
             summary['marked'] += model.objects.filter(pk__in=newly_missing).update(missing_since=now)
-            if len(newly_missing) >= settings.REMOVAL_WARN_COUNT:
-                deadline = timezone.localtime(now + grace).strftime('%Y-%m-%d %H:%M %Z')
-                message = (
-                    f"{len(newly_missing)} {label}s under '{root}' went missing in one pass. They'll "
-                    f"be deleted from the database (with their faces) after {deadline} unless they "
-                    f"reappear inside the library before then."
-                )
-                settings.LOGGER.warning(f"removal pass: {message}")
-                common.log_error(f'{ALERT_SOURCE}.large_batch_missing', message)
 
         expired = [
             pk for pk, missing_since in missing

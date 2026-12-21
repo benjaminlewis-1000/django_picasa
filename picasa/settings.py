@@ -987,14 +987,15 @@ MISSING_FILE_GRACE_PERIOD = timedelta(hours=24)
 #     Moves inside the library never count here: the removal pass only
 #     runs right after a complete scan, which has already re-pointed
 #     moved rows at their new paths.
-#   - REMOVAL_WARN_COUNT or more rows newly going missing in one pass:
-#     not blocked, just one ApplicationError saying when they'll go.
-# For a genuine large deletion the guards block, manage.py
-# confirm_removed_files --root <path> deletes the confirmed-missing rows
-# under that root directly.
+#   - REMOVAL_CONFIRM_COUNT or more rows newly going missing in one pass,
+#     however small a share of the root: also untouched until a human
+#     confirms. (Per the user, 2026-12-20: a big batch should be
+#     confirmed, not deleted by default.)
+# To confirm, manage.py confirm_removed_files --root <folder> reports
+# what would go, and --yes deletes the confirmed-missing rows directly.
 REMOVAL_BLOCK_FRACTION = 0.5
 REMOVAL_BLOCK_MIN_COUNT = 50
-REMOVAL_WARN_COUNT = 500
+REMOVAL_CONFIRM_COUNT = 500
 
 # api/upload_views.py -- authenticated user-facing upload endpoint.
 # Deliberately generous defaults (easy to lower later once real usage
@@ -1081,16 +1082,18 @@ SOFT_IGNORE_NAME = '.ignore'
 IGNORED_NAMES=[BLANK_FACE_NAME, SOFT_IGNORE_NAME, '.realignore', '.jessicatodo', '.cutler_tbd']
 CLASSIFY_MODEL_PATH = '/code/face_manager/face_classifier/models'
 # KeyedImageView's slideshow/rotation_preview size. ?width=/?height= pick
-# a different box; the photo is fit inside it (upscaling allowed). The
-# result never exceeds a 4K screen's worth of pixels in either
-# orientation (2026-12-20): before, ?height= was unbounded, so a huge value
-# returned full-resolution originals to anyone with the public slideshow
-# key, or allocated a multi-GB image and killed the worker; ?height=0
-# fell through to the unresized original.
+# a different box; the photo is fit inside it (upscaling allowed), so a
+# screen asking for its own size gets exactly that and never rescales.
+# The cap sits just above UHD 4K, at DCI 4K (4096x2160) in either
+# orientation, so both kinds of 4K display can ask for their full size
+# (2026-12-20). Before, ?height= was unbounded: a huge value returned
+# full-resolution originals to anyone with the public slideshow key, or
+# allocated a multi-GB image and killed the worker; ?height=0 fell
+# through to the unresized original.
 DEFAULT_RESOLUTION_WIDTH = 3840
 DEFAULT_RESOLUTION_HEIGHT = 2160
-MAX_RENDER_LONG_EDGE = 3840
-MAX_RENDER_PIXELS = 3840 * 2160
+MAX_RENDER_LONG_EDGE = 4096
+MAX_RENDER_PIXELS = 4096 * 2160
 DEFAULT_AUTO_FIELD = 'django.db.models.AutoField'
 APPEND_SLASH=True # Allow URLs to append a trailing slash
 

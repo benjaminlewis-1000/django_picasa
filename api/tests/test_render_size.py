@@ -47,9 +47,25 @@ class RenderSizeTests(ApiTestCase):
     def test_portrait_screen_box_is_allowed(self):
         self.assertEqual(_render_size(3024, 4032, 2160, 3840), (2160, 2880))
 
+    def test_a_4k_screen_gets_exactly_its_own_size(self):
+        # No double scaling: a photo with the screen's own aspect ratio,
+        # from any source size, comes back at exactly the screen size.
+        for src in ((1920, 1080), (4000, 2250), (5472, 3078), (7680, 4320)):
+            self.assertEqual(_render_size(*src, 3840, 2160), (3840, 2160), src)   # UHD
+            self.assertEqual(_render_size(src[1], src[0], 2160, 3840), (2160, 3840), src)  # portrait UHD
+        for src in ((2048, 1080), (4096, 2160), (8192, 4320)):
+            self.assertEqual(_render_size(*src, 4096, 2160), (4096, 2160), src)   # DCI 4K
+
+    def test_cap_sits_just_above_4k(self):
+        self.assertEqual((LONG, PIXELS), (4096, 4096 * 2160))
+        # An 8K request gets the DCI pixel budget in the photo's own shape:
+        # just over UHD for a 16:9 photo, exactly DCI for a DCI-shaped one.
+        self.assertEqual(_render_size(1920, 1080, 7680, 4320), (3965, 2230))
+        self.assertEqual(_render_size(2048, 1080, 8192, 4320), (4096, 2160))
+
     def test_face_types_stay_700_tall_but_capped(self):
         self.assertEqual(_render_size(4032, 3024, float('inf'), 700), (933, 700))
-        self.assertEqual(_render_size(10000, 1000, float('inf'), 700), (3840, 384))
+        self.assertEqual(_render_size(10000, 1000, float('inf'), 700), (4096, 409))
 
 
 class KeyedImageSizeCapTests(ApiTestCase):
@@ -82,6 +98,10 @@ class KeyedImageSizeCapTests(ApiTestCase):
 
     def test_width_parameter_is_honored(self):
         self.assertEqual(self._size(self._get('&width=1920')), (1920, 1440))
+
+    def test_4k_screens_requesting_their_own_size_get_exactly_it(self):
+        self.assertEqual(self._size(self._get('&width=3840&height=2160', w=4000, h=2250)), (3840, 2160))
+        self.assertEqual(self._size(self._get('&width=4096&height=2160', w=4096, h=2160)), (4096, 2160))
 
     def test_portrait_screen_request(self):
         self.assertEqual(self._size(self._get('&width=2160&height=3840', w=3024, h=4032)), (2160, 2880))
