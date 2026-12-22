@@ -6,12 +6,22 @@ retry created the same faces again. The pipeline is deterministic, so the
 copies are exact: same video, same first/last timestamps, same box, same
 thumbnail frame, same embedding.
 
-For each group of exact copies this keeps one -- validated first, then a
-real name, then kps, then det_score, then lowest id (the same preference
-merge_duplicate_videofiles uses) -- folds the others' rejected suggestions
-into it, and deletes the rest with Face.delete() so their thumbnail files
-go too. A group is left alone, and reported, if its copies are tagged to
-different real people or their embeddings aren't essentially identical.
+For each group of exact copies this keeps one -- a copy tagged to a real
+person first, then one confirmed to .ignore/.realignore (a human decision
+too), then validated, then kps, then det_score, then lowest id -- folds
+the others' rejected suggestions into it, and deletes the rest with
+Face.delete() so their thumbnail files go too. A group is left alone, and
+reported, if its copies are tagged to different real people, or if two
+copies both have an embedding and they aren't essentially identical.
+(Confirming a face to .ignore clears its embedding by design, so a
+missing embedding isn't evidence either way; the exact box/timestamp
+match is.)
+
+Production on 2026-12-22 had 133 groups. Not all come from timeouts:
+61 are on non-square-pixel videos re-processed by
+redetect_sar_affected_videos, which skips embedding-less (e.g. ignored)
+faces when matching and so can re-create them; 41 were created within
+the same run, cause not yet known (see AUDIT_FINDINGS S1).
 
     manage.py dedupe_video_face_copies --dry-run
     manage.py dedupe_video_face_copies --yes
@@ -22,7 +32,24 @@ from django.db import transaction
 from django.db.models import Count
 
 from face_manager.models import Face
-from filepopulator.management.commands.merge_duplicate_videofiles import _has_real_label, _survivor_key
+from django.conf import settings
+
+from filepopulator.management.commands.merge_duplicate_videofiles import _has_real_label
+
+HUMAN_IGNORE_NAMES = {settings.SOFT_IGNORE_NAME, '.realignore'}
+
+
+def _survivor_key(info):
+    """Lower sorts first (wins). Never discards a human decision: a real
+    name beats a confirmed ignore, which beats an unreviewed copy."""
+    name = info['person_name']
+    return (
+        0 if _has_real_label(name) else (1 if name in HUMAN_IGNORE_NAMES else 2),
+        0 if info['validated'] else 1,
+        0 if info['has_kps'] else 1,
+        0 if info['has_det_score'] else 1,
+        info['id'],
+    )
 
 COPY_KEY = [
     'source_video_file_id', 'video_first_timestamp_seconds', 'video_last_timestamp_seconds',
@@ -64,9 +91,10 @@ def find_copy_groups():
         if len(real_labels) > 1:
             yield survivor, losers, f"tagged to different people ({', '.join(sorted(real_labels))})"
             continue
-        sims = [_cosine(survivor.face_encoding_512, f.face_encoding_512) for f in losers]
-        if any(s is None or s < MIN_COPY_SIMILARITY for s in sims):
-            yield survivor, losers, "embeddings differ, so these may not be copies"
+        with_embedding = [f for f in [survivor] + losers if f.face_encoding_512 is not None]
+        sims = [_cosine(with_embedding[0].face_encoding_512, f.face_encoding_512) for f in with_embedding[1:]]
+        if any(sim is not None and sim < MIN_COPY_SIMILARITY for sim in sims):
+            yield survivor, losers, "two copies' embeddings differ, so these may not be copies"
             continue
         yield survivor, losers, None
 

@@ -256,8 +256,36 @@ class DedupeVideoFaceCopiesTests(TestCase):
         f = self._copy(embedding=0.5)
         Face.objects.filter(pk=f.pk).update(face_encoding_512=[0.5] * 256 + [-0.5] * 256)
         out = self._run('--yes')
-        self.assertIn('embeddings differ', out)
+        self.assertIn("embeddings differ", out)
         self.assertEqual(Face.objects.filter(source_video_file=self.video).count(), 2)
+
+    def _ignore(self):
+        from face_manager.models import Person
+        return Person.objects.get(person_name='.ignore')
+
+    def _without_embedding(self, face):
+        Face.objects.filter(pk=face.pk).update(face_encoding_512=None)
+        return face
+
+    def test_an_ignore_decision_beats_an_unreviewed_copy(self):
+        unreviewed = self._copy()  # created first: lowest id alone would keep it
+        ignored = self._without_embedding(self._copy(declared_name=self._ignore()))
+        self._run('--yes')
+        self.assertTrue(Face.objects.filter(pk=ignored.pk).exists())
+        self.assertFalse(Face.objects.filter(pk=unreviewed.pk).exists())
+
+    def test_a_real_tag_beats_an_ignore_decision_even_if_only_the_ignore_is_validated(self):
+        ignored = self._without_embedding(self._copy(declared_name=self._ignore(), validated=True))
+        tagged = self._copy(declared_name=self.nathaniel)
+        self._run('--yes')
+        self.assertTrue(Face.objects.filter(pk=tagged.pk).exists())
+        self.assertFalse(Face.objects.filter(pk=ignored.pk).exists())
+
+    def test_ignored_copies_without_embeddings_still_collapse(self):
+        a = self._without_embedding(self._copy(declared_name=self._ignore()))
+        self._without_embedding(self._copy(declared_name=self._ignore()))
+        self._run('--yes')
+        self.assertEqual(list(Face.objects.filter(source_video_file=self.video).values_list('id', flat=True)), [a.id])
 
     def test_faces_that_are_not_copies_are_untouched(self):
         self._copy(box_left=10)
