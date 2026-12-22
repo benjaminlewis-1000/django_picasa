@@ -1027,6 +1027,13 @@ def sample_stride(fps):
 # Django/ONNX orchestration layer
 # ---------------------------------------------------------------------------
 
+def _remove_file_quietly(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
 # Every field VideoFaceExtractor._set_face_box_and_thumbnail() can change --
 # for callers saving with update_fields (face_manager/safe_save.py).
 BOX_AND_THUMBNAIL_FIELDS = [
@@ -1370,9 +1377,13 @@ class VideoFaceExtractor(object):
 
         frame = frame_pixels[best_rep['frame_idx']]
         try:
-            self._set_face_box_and_thumbnail(
+            # The replaced (provisional) thumbnail is deleted only once the
+            # save commits, and only the fields this changes are written
+            # (audit item H2) -- the face was already saved once, so it's
+            # visible to the frontend while classification ran.
+            replaced = self._set_face_box_and_thumbnail(
                 face, frame, best_rep['box'], best_rep['kps'], best_rep['frame_idx'] / fps,
-                det_score=best_rep['det_score'],
+                det_score=best_rep['det_score'], delete_replaced_thumbnail=False,
             )
             # A real CHECK-constraint-violating save() must not poison
             # any OUTER transaction this ever runs inside (none exists
@@ -1381,7 +1392,9 @@ class VideoFaceExtractor(object):
             # callers, rather than depending on always being the
             # outermost/only transaction).
             with transaction.atomic():
-                face.save()
+                face.save(update_fields=BOX_AND_THUMBNAIL_FIELDS)
+                if isinstance(replaced, str):
+                    transaction.on_commit(lambda path=replaced: _remove_file_quietly(path))
         except Exception as e:
             # Real gap found 2026-11-09, investigating whether the
             # already-fixed (2026-11-08) face_kps_within_box_margin bug

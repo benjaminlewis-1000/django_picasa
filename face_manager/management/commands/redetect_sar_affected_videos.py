@@ -54,6 +54,7 @@
 # timed-out video and reports it, rather than tracking a persistent
 # retry count/permanent-failure field the way the real-time pipeline
 # does; re-run the command later to retry anything skipped this way.
+import os
 import signal
 import time
 
@@ -62,12 +63,29 @@ from django.core.management.base import BaseCommand
 from django.db import transaction
 
 from face_manager.models import Face
+from face_manager.safe_save import face_snapshot, save_face_if_unchanged
 from face_manager.tasks import (
     _VideoProcessingTimeout, _check_video_timeout, _video_timeout_state,
     PER_VIDEO_TIMEOUT_CHECK_INTERVAL_SECONDS,
 )
 from filepopulator.models import VideoFile
-from video_face_pipeline import VideoFaceExtractor, match_redetect_candidates_to_existing_faces
+from video_face_pipeline import BOX_AND_THUMBNAIL_FIELDS, VideoFaceExtractor, match_redetect_candidates_to_existing_faces
+
+# What re-pointing a matched face depends on (face_manager/safe_save.py).
+GEOMETRY_SNAPSHOT_FIELDS = [
+    'box_left', 'box_top', 'box_right', 'box_bottom', 'kps',
+    'video_thumbnail_frame_seconds', 'face_thumbnail',
+]
+MATCHED_FACE_UPDATE_FIELDS = BOX_AND_THUMBNAIL_FIELDS + [
+    'face_encoding_512', 'video_first_timestamp_seconds', 'video_last_timestamp_seconds',
+]
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
 
 
 class Command(BaseCommand):
@@ -89,7 +107,10 @@ class Command(BaseCommand):
             if effective_embedding is None or effective_embedding == settings.NON_DETECTED_FACE_ENCODING:
                 skipped += 1
                 continue
-            usable.append({'face': f, 'embedding': effective_embedding})
+            usable.append({
+                'face': f, 'embedding': effective_embedding,
+                'snapshot': face_snapshot(f, GEOMETRY_SNAPSHOT_FIELDS),
+            })
         return usable, skipped
 
     def handle(self, *args, **options):
@@ -184,11 +205,24 @@ class Command(BaseCommand):
                     face.video_last_timestamp_seconds = extractor._clamp_to_duration(
                         video, cand['last_sample'] / fps, 'video_last_timestamp_seconds'
                     )
-                    extractor._set_face_box_and_thumbnail(
-                        face, provisional_frame, provisional['box'], provisional['kps'],
-                        provisional['frame_idx'] / fps, det_score=provisional['det_score'],
-                    )
-                    face.save()
+                    # Only these fields, and only if the face's geometry is
+                    # unchanged since this video's faces were loaded -- the
+                    # re-detection takes minutes per video (audit item H2,
+                    # face_manager/safe_save.py). The replaced thumbnail is
+                    # deleted only once the save commits.
+                    def write_box_and_thumbnail(face=face, frame=provisional_frame, rep=provisional):
+                        replaced = extractor._set_face_box_and_thumbnail(
+                            face, frame, rep['box'], rep['kps'], rep['frame_idx'] / fps,
+                            det_score=rep['det_score'], delete_replaced_thumbnail=False,
+                        )
+                        if isinstance(replaced, str):
+                            transaction.on_commit(lambda path=replaced: _remove_quietly(path))
+
+                    if not save_face_if_unchanged(
+                        face, existing[i]['snapshot'], MATCHED_FACE_UPDATE_FIELDS,
+                        before_save=write_box_and_thumbnail,
+                    ):
+                        self.stdout.write(f"    face {face.id}: changed or deleted mid-run -- left as is")
 
                 for j, cand in enumerate(candidates):
                     if j in matched_cand_idx:

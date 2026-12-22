@@ -55,6 +55,7 @@
 #      correctable quality issue, since a track with no good frame has
 #      nothing better to switch to.
 import csv
+import os
 import signal
 import time
 from collections import defaultdict
@@ -65,12 +66,28 @@ from django.db import transaction
 from django.core.management.base import BaseCommand
 
 from face_manager.models import Face
+from face_manager.safe_save import face_snapshot, save_face_if_unchanged
 from face_manager.tasks import (
     _VideoProcessingTimeout, _check_video_timeout, _video_timeout_state,
     PER_VIDEO_TIMEOUT_CHECK_INTERVAL_SECONDS,
 )
 from filepopulator.models import VideoFile
-from video_face_pipeline import VideoFaceExtractor, match_redetect_candidates_to_existing_faces
+from video_face_pipeline import BOX_AND_THUMBNAIL_FIELDS, VideoFaceExtractor, match_redetect_candidates_to_existing_faces
+
+# What a thumbnail/box re-pick depends on (face_manager/safe_save.py): the
+# face's geometry as it was when this video's faces were loaded. Not the
+# name -- a better thumbnail is better whoever the face is.
+GEOMETRY_SNAPSHOT_FIELDS = [
+    'box_left', 'box_top', 'box_right', 'box_bottom', 'kps',
+    'video_thumbnail_frame_seconds', 'face_thumbnail',
+]
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
 
 DEFAULT_QUALITY_THRESHOLD = 10.0
 DEFAULT_MIN_BOX_AREA = 10000  # 100x100px -- see this file's own docstring
@@ -182,7 +199,7 @@ class Command(BaseCommand):
         )
 
         extractor = VideoFaceExtractor()
-        improved = unmatched = no_improvement = failed = timed_out = 0
+        improved = unmatched = no_improvement = failed = timed_out = skipped_changed = 0
         t0 = time.time()
 
         for vi, video_id in enumerate(video_ids, start=1):
@@ -193,6 +210,8 @@ class Command(BaseCommand):
 
             face_ids = [fid for fid, _ in candidates_by_video[video_id]]
             faces = {f.id: f for f in Face.objects.filter(id__in=face_ids)}
+            # Each video takes minutes; see the save below (audit item H2).
+            snapshots = {fid: face_snapshot(f, GEOMETRY_SNAPSHOT_FIELDS) for fid, f in faces.items()}
             old_scores = dict(candidates_by_video[video_id])
 
             try:
@@ -261,14 +280,30 @@ class Command(BaseCommand):
                 if dry_run:
                     continue
 
-                with transaction.atomic():
-                    frame = frame_pixels[best_rep['frame_idx']]
-                    face.set_embedding('face_encoding_512', cand['centroid'].tolist())
-                    extractor._set_face_box_and_thumbnail(
-                        face, frame, best_rep['box'], best_rep['kps'],
-                        best_rep['frame_idx'] / fps, det_score=best_rep['det_score'],
+                # Locks the row and skips the face if its geometry changed or
+                # it was deleted since this video's faces were loaded; writes
+                # only these fields, so a tag made meanwhile isn't reverted.
+                # The new thumbnail is written only once that check passes,
+                # and the old one deleted only once the save commits (audit
+                # item H2, face_manager/safe_save.py).
+                frame = frame_pixels[best_rep['frame_idx']]
+                face.set_embedding('face_encoding_512', cand['centroid'].tolist())
+
+                def write_box_and_thumbnail(face=face, frame=frame, rep=best_rep):
+                    replaced = extractor._set_face_box_and_thumbnail(
+                        face, frame, rep['box'], rep['kps'], rep['frame_idx'] / fps,
+                        det_score=rep['det_score'], delete_replaced_thumbnail=False,
                     )
-                    face.save()
+                    if isinstance(replaced, str):
+                        transaction.on_commit(lambda path=replaced: _remove_quietly(path))
+
+                if not save_face_if_unchanged(
+                    face, snapshots[face_id], BOX_AND_THUMBNAIL_FIELDS + ['face_encoding_512'],
+                    before_save=write_box_and_thumbnail,
+                ):
+                    improved -= 1
+                    skipped_changed += 1
+                    self.stdout.write(f'  face {face_id}: changed or deleted mid-run -- skipped')
 
             if vi % 20 == 0:
                 elapsed = time.time() - t0
@@ -280,5 +315,6 @@ class Command(BaseCommand):
         verb = 'Would improve' if dry_run else 'Improved'
         self.stdout.write(
             f'\n{verb} {improved}, unmatched {unmatched}, no_improvement {no_improvement}, '
-            f'failed {failed}, timed_out {timed_out} (out of {total_candidates} candidate(s)).'
+            f'failed {failed}, timed_out {timed_out}, skipped (changed mid-run) {skipped_changed} '
+            f'(out of {total_candidates} candidate(s)).'
         )

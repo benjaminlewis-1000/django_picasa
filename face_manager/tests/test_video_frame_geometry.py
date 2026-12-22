@@ -497,7 +497,7 @@ class RedetectSarAffectedVideosTests(TestCase):
         mock_extractor._compute_candidate_groups.return_value = (fps, {0: np.zeros((10, 10, 3), dtype=np.uint8)}, candidates)
         mock_extractor._clamp_to_duration.side_effect = lambda video, seconds, label: seconds
 
-        def fake_set_box(face, frame, box, kps, timestamp_seconds, det_score=None):
+        def fake_set_box(face, frame, box, kps, timestamp_seconds, det_score=None, delete_replaced_thumbnail=True):
             face.box_left, face.box_top, face.box_right, face.box_bottom = box
             face.kps = list(kps)
             face.det_score = det_score

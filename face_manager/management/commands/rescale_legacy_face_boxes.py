@@ -48,10 +48,19 @@ import numpy as np
 from django.conf import settings
 from django.core.files.base import ContentFile
 from django.core.management.base import BaseCommand
+from django.db import transaction
 
 import common
 from face_manager.models import Face
+from face_manager.safe_save import face_snapshot, save_face_if_unchanged
 from video_face_pipeline import decode_face_thumbnail
+
+# The run loads every candidate face up front and works through them for
+# as long as it takes (audit item H2, face_manager/safe_save.py): a face
+# whose geometry changed in the meantime is skipped, and only these
+# fields are written.
+RESCALE_SNAPSHOT_FIELDS = ['box_left', 'box_top', 'box_right', 'box_bottom', 'kps', 'relative_size', 'face_thumbnail']
+RESCALE_UPDATE_FIELDS = ['box_left', 'box_top', 'box_right', 'box_bottom', 'relative_size', 'face_thumbnail']
 
 # Below this, a face's own implied ratio is close enough to 1.0 that no
 # rescale is needed at all -- matches the >5% mismatch threshold used
@@ -170,6 +179,13 @@ def _load_image(img_obj):
     if img_numpy is None or len(getattr(img_numpy, 'shape', ())) != 3:
         return None
     return img_numpy
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
 
 
 class Command(BaseCommand):
@@ -296,6 +312,9 @@ class Command(BaseCommand):
         return counts
 
     def _process_face(self, face, ratio, img_numpy, img_w, img_h, diff_threshold, dry_run):
+        # Taken before anything below changes `face`, so it's the face as
+        # this run loaded it.
+        snapshot = face_snapshot(face, RESCALE_SNAPSHOT_FIELDS)
         new_left = max(0, min(face.box_left * ratio, img_w))
         new_top = max(0, min(face.box_top * ratio, img_h))
         new_right = max(0, min(face.box_right * ratio, img_w))
@@ -336,26 +355,23 @@ class Command(BaseCommand):
             return 'encode_failed'
         new_thumb_bytes = buffer_img.tobytes()
 
-        old_thumbnail_path = None
-        try:
-            old_thumbnail_path = face.face_thumbnail.path
-        except ValueError:
-            pass
-
-        face.box_left = new_left
-        face.box_top = new_top
-        face.box_right = new_right
-        face.box_bottom = new_bottom
-        face.relative_size = new_relative_size
-
-        thumb_filename = f'rescale_{face.source_image_file_id}_{face.id}.jpg'
-        face.face_thumbnail.save(thumb_filename, ContentFile(new_thumb_bytes), save=False)
-        face.save()
-
-        if old_thumbnail_path:
+        def write_box_and_thumbnail():
             try:
-                os.remove(old_thumbnail_path)
-            except FileNotFoundError:
-                pass
+                old_thumbnail_path = face.face_thumbnail.path
+            except ValueError:
+                old_thumbnail_path = None
+            face.box_left = new_left
+            face.box_top = new_top
+            face.box_right = new_right
+            face.box_bottom = new_bottom
+            face.relative_size = new_relative_size
+            thumb_filename = f'rescale_{face.source_image_file_id}_{face.id}.jpg'
+            face.face_thumbnail.save(thumb_filename, ContentFile(new_thumb_bytes), save=False)
+            # Only once the save has committed, so a failed save never
+            # leaves the face pointing at a deleted file.
+            if old_thumbnail_path and old_thumbnail_path != face.face_thumbnail.path:
+                transaction.on_commit(lambda: _remove_quietly(old_thumbnail_path))
 
+        if not save_face_if_unchanged(face, snapshot, RESCALE_UPDATE_FIELDS, before_save=write_box_and_thumbnail):
+            return 'changed_mid_run'
         return 'fixed'

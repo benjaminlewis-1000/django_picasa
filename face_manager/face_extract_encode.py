@@ -685,7 +685,11 @@ class FaceExtractor(object):
                 continue
 
             face_obj.reencoded = True
-            face_obj.save()
+            # Only what this changes (audit item H2) -- see
+            # update_existing_face_to_insightface().
+            face_obj.save(update_fields=[
+                'face_encoding_512', 'box_left', 'box_top', 'box_right', 'box_bottom', 'reencoded',
+            ])
 
     def update_existing_face_to_insightface(self, existing_face, new_data, img_numpy=None):
 
@@ -751,7 +755,15 @@ class FaceExtractor(object):
             except Exception as e:
                 settings.LOGGER.error(f"LVFace encoding failed for Face (updating existing): {e}")
 
-        existing_face.save()
+        # Only what this changes -- the face was loaded when this image's
+        # processing started, so a plain save() could revert a name set
+        # on it in the meantime, or re-insert it if it was deleted
+        # (audit item H2).
+        existing_face.save(update_fields=[
+            'face_encoding_512', 'face_encoding_lvface_b', 'kps', 'det_score',
+            'box_left', 'box_top', 'box_right', 'box_bottom',
+            'detected_age', 'detected_gender', 'reencoded',
+        ])
 
     def add_new_face(self, insight_detected_face, img_obj, img_numpy):
 

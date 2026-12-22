@@ -427,3 +427,51 @@ class ClassifierMidRunEditTests(TestCase):
         self.assertNotEqual(rejected.poss_ident1_id, self.candidate.id)
         self.assertEqual(untouched.poss_ident1_id, self.candidate.id)
         self.assertEqual(self.assigner.skipped_changed_mid_run, 2)
+
+
+@override_settings(MEDIA_ROOT=MEDIA)
+class RescaleLegacyBoxesMidRunEditTests(TestCase):
+    """rescale_legacy_face_boxes -- loads every candidate face up front.
+    Drives its per-face step directly; the mid-run edit happens at the
+    pixel-comparison step, after the face was loaded and before it saves."""
+
+    CMD = 'face_manager.management.commands.rescale_legacy_face_boxes'
+
+    def setUp(self):
+        self.image = make_image()  # 800x286
+        self.face = make_face(self.image, declared_name=get_default_blank_person(),
+                              box_left=10, box_top=10, box_right=40, box_bottom=40)
+        Face.objects.filter(pk=self.face.pk).update(relative_size=30 / 286)
+        self.face.refresh_from_db()
+        self.old_thumb_path = self.face.face_thumbnail.path
+        self.nathaniel = make_person("Nathaniel")
+
+    def _process(self, mid_run_edit):
+        from face_manager.management.commands.rescale_legacy_face_boxes import Command
+
+        def diff(*args, **kwargs):
+            mid_run_edit()
+            return 0.0
+
+        img = np.full((286, 800, 3), 120, dtype=np.uint8)
+        with patch(f'{self.CMD}._mean_abs_pixel_diff', side_effect=diff), \
+             self.captureOnCommitCallbacks(execute=True):
+            return Command()._process_face(self.face, 1.0, img, 800, 286, 10.0, False)
+
+    def test_a_tag_made_mid_run_survives_and_the_old_thumbnail_goes_after_commit(self):
+        result = self._process(lambda: _human_tags(self.face.id, self.nathaniel))
+        self.assertEqual(result, 'fixed')
+        self.face.refresh_from_db()
+        self.assertEqual(self.face.declared_name, self.nathaniel)
+        self.assertTrue(self.face.validated)
+        self.assertNotEqual(self.face.face_thumbnail.path, self.old_thumb_path)
+        self.assertTrue(os.path.exists(self.face.face_thumbnail.path))
+        self.assertFalse(os.path.exists(self.old_thumb_path))
+
+    def test_geometry_changed_mid_run_is_skipped(self):
+        result = self._process(lambda: Face.objects.filter(pk=self.face.pk).update(box_left=12))
+        self.assertEqual(result, 'changed_mid_run')
+        self.face.refresh_from_db()
+        self.assertEqual(self.face.box_left, 12)
+        self.assertEqual(self.face.face_thumbnail.path, self.old_thumb_path)
+        self.assertTrue(os.path.exists(self.old_thumb_path))

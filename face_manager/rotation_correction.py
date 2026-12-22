@@ -156,7 +156,9 @@ def apply_rotation_correction(image, extractor):
 
             _save_face_thumbnail(face, image, extractor, rotated_numpy, new_box)
 
-            face.save()
+            # Only what this changes, so it can't revert a name/validation
+            # set on the face in the meantime (audit item H2).
+            face.save(update_fields=['box_left', 'box_top', 'box_right', 'box_bottom', 'kps', 'face_thumbnail'])
             updated_face_ids.append(face.id)
 
         image.image = rotated_pil
