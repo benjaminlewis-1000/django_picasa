@@ -18,6 +18,7 @@ from django.conf import settings
 from django.db.models import Count, Q, F
 from django.db.models.functions import Abs
 from face_manager.models import Person, Face
+from face_manager.safe_save import bulk_update_faces_if_unchanged, face_snapshot
 from filepopulator.models import ImageFile
 from tqdm import tqdm
 import numpy as np
@@ -25,6 +26,11 @@ import os
 import pandas as pd
 import pickle
 import time
+
+# What a batch's new suggestions depend on (face_manager/safe_save.py):
+# the face is still unconfirmed, and its rejected list is the one the
+# suggestions were computed against.
+CLASSIFY_SNAPSHOT_FIELDS = ['declared_name_id', 'rejected_fields']
 
 
 class faceAssigner():
@@ -36,6 +42,9 @@ class faceAssigner():
         super(faceAssigner, self).__init__()
 
         self.DEBUG=debug
+        # Faces whose new suggestions were dropped because they were
+        # confirmed or had a suggestion rejected mid-run (audit item H2).
+        self.skipped_changed_mid_run = 0
         self.ENCODINGS_PKL_FILE='/models/face_assign_preload.pkl'
         # How many days the encoding cache is trusted before load_encodings()
         # even bothers checking whether anything's changed (see that
@@ -922,6 +931,13 @@ class faceAssigner():
         unassigned() already does it, unchanged; only the similarity/
         percentile computation is batched, by passing each face's
         finished row through to the existing per-face method."""
+        # These faces were read when execute() started -- for the weekly
+        # full pass, hours ago. If one has since been confirmed to
+        # someone, or had a suggestion rejected, the save below leaves it
+        # alone instead of putting a stale suggestion back on it (audit
+        # item H2, face_manager/safe_save.py).
+        snapshots = {f.id: face_snapshot(f, CLASSIFY_SNAPSHOT_FIELDS) for f in faces}
+
         # face_encoding_512 is halfvec-backed since the 2026-12-03
         # pgvector cutover (see CLAUDE.md).
         encodings = np.stack([np.array(f.face_encoding_512) for f in faces])
@@ -1015,7 +1031,13 @@ class faceAssigner():
             ] + [
                 f'weight_{i}' for i in range(1, Face.NUM_POSSIBLE_IDENTITIES + 1)
             ]
-            Face.objects.bulk_update(faces_to_save, _POSS_IDENT_FIELDS)
+            skipped = bulk_update_faces_if_unchanged(faces_to_save, snapshots, _POSS_IDENT_FIELDS)
+            if skipped:
+                self.skipped_changed_mid_run = getattr(self, 'skipped_changed_mid_run', 0) + skipped
+                settings.LOGGER.info(
+                    f"assign_faces: {skipped} face(s) in this batch were confirmed or had a "
+                    f"suggestion rejected mid-run -- their new suggestions weren't saved."
+                )
 
     def _verify_classification_invariant(self):
         """Safety net, run at the end of every execute() call: a face

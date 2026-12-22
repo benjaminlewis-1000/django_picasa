@@ -1211,6 +1211,7 @@ class RemediateVideoFaceGeometryTests(TestCase):
         mock_locate.assert_called_once()
         mock_ext._set_face_box_and_thumbnail.assert_called_once_with(
             face, fake_frame, [20, 20, 80, 80], [[0, 0]] * 5, timestamp_seconds=12.5, det_score=0.85,
+            delete_replaced_thumbnail=False,
         )
         self.assertIn("1 fixed", out.getvalue())
         face.refresh_from_db()
@@ -1399,6 +1400,7 @@ class RemediateVideoFaceGeometryTests(TestCase):
         mock_locate.assert_called_once()
         mock_ext._set_face_box_and_thumbnail.assert_called_once_with(
             face, real_frame, [12, 12, 48, 48], [[1, 1]] * 5, timestamp_seconds=12.5, det_score=0.88,
+            delete_replaced_thumbnail=False,
         )
         self.assertIn("1 fixed via a confident nearby detection", out.getvalue())
         self.assertIn("1 of the above had no thumbnail file on disk at all", out.getvalue())

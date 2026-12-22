@@ -4,6 +4,7 @@ from django.conf import settings
 from django.db.models import F, Q
 from django.db.models.expressions import RawSQL
 from face_manager.models import Person, Face
+from face_manager.safe_save import face_snapshot, save_face_if_unchanged
 from filepopulator.models import ImageFile, below_collection_floor
 from insightface.app import FaceAnalysis
 import ctypes
@@ -46,6 +47,15 @@ try:
     _libc = ctypes.CDLL('libc.so.6')
 except OSError:
     _libc = None
+
+
+# What reencode_missing_faces() relies on per face: still not confirmed
+# to an ignore name, same box and kps, and the embeddings it fills in
+# still missing. See face_manager/safe_save.py.
+REENCODE_SNAPSHOT_FIELDS = [
+    'declared_name_id', 'box_left', 'box_top', 'box_right', 'box_bottom', 'kps',
+    'face_encoding_512', 'face_encoding_lvface_b',
+]
 
 
 def _trim_malloc_arena():
@@ -1221,9 +1231,14 @@ class FaceExtractor(object):
         so repeated calls for faces from the same video within one run
         still only probe that video once, same as before this was
         extracted. Any failure is logged and simply leaves this face's
-        encoding unset for a later run to retry -- never raises."""
+        encoding unset for a later run to retry -- never raises.
+
+        Returns False if the face changed or was deleted while this was
+        working on it (see face_manager/safe_save.py) and the save was
+        skipped, None otherwise."""
         from video_face_pipeline import ffprobe_info, extract_frame_near_timestamp
 
+        snapshot = face_snapshot(face, REENCODE_SNAPSHOT_FIELDS + ['video_thumbnail_frame_seconds'])
         video = face.source_video_file
         if video is None or not video.filename or not os.path.exists(video.filename):
             return
@@ -1278,7 +1293,11 @@ class FaceExtractor(object):
             return
 
         face.set_embedding('face_encoding_lvface_b', embedding.tolist())
-        face.save(update_fields=['face_encoding_lvface_b'])
+        if not save_face_if_unchanged(face, snapshot, ['face_encoding_lvface_b']):
+            settings.LOGGER.info(
+                f"LVFace re-encode: video Face {face.id} changed (or was deleted) mid-run -- skipped."
+            )
+            return False
 
     def _reencode_missing_faces_locked(self, collection=None, lvface_max_runtime_seconds='default',
                                         shard_index=None, total_shards=None):
@@ -1368,6 +1387,7 @@ class FaceExtractor(object):
 
         rec_model = self.app.app.models['recognition']
         processed_count = 0
+        skipped_changed = 0
         ffprobe_cache = {}
 
         for face in faces_to_process:
@@ -1379,7 +1399,8 @@ class FaceExtractor(object):
                 break
 
             if face.source_video_file_id is not None:
-                self._reencode_one_video_face(face, ffprobe_cache)
+                if self._reencode_one_video_face(face, ffprobe_cache) is False:
+                    skipped_changed += 1
                 _trim_malloc_arena()
                 continue
 
@@ -1387,6 +1408,14 @@ class FaceExtractor(object):
             if img_obj is None or not img_obj.filename or not os.path.exists(img_obj.filename):
                 settings.LOGGER.error(f"Cannot re-encode Face {face.id}: source image missing or unset.")
                 continue
+
+            # The whole candidate list was loaded when this run started
+            # (up to LVFACE_REENCODE_MAX_RUNTIME_SECONDS ago) -- see
+            # face_manager/safe_save.py. If the face has since been
+            # renamed (e.g. confirmed to .ignore), re-boxed, deleted or
+            # given an embedding by something else, the save below skips
+            # it rather than writing stale work over newer data.
+            snapshot = face_snapshot(face, REENCODE_SNAPSHOT_FIELDS)
 
             # Checked live against the collection's CURRENT thresholds,
             # not a stored flag -- see below_collection_floor()'s own
@@ -1554,10 +1583,20 @@ class FaceExtractor(object):
                     face.set_embedding('face_encoding_lvface_b', lv_embedding.tolist())
                     lvface_touched = True
 
+            # Only the fields this job changes -- a plain save() used to
+            # write every column back as of the run's start, reverting
+            # any name/validation/suggestion set since (audit item H2).
+            update_fields = []
             if insight_touched:
-                face.save()
-            elif lvface_touched:
-                face.save(update_fields=['face_encoding_lvface_b'])
+                update_fields += ['face_encoding_512', 'kps', 'reencoded']
+            if lvface_touched:
+                update_fields.append('face_encoding_lvface_b')
+            if update_fields and not save_face_if_unchanged(face, snapshot, update_fields):
+                skipped_changed += 1
+                settings.LOGGER.info(
+                    f"reencode_missing_faces: Face {face.id} changed (or was deleted) while this "
+                    f"run was working on it -- skipped; a later run retries it if it still needs it."
+                )
 
             # Covers this face's own native allocations (image decode,
             # ONNX inference buffers) before moving to the next --
@@ -1565,6 +1604,11 @@ class FaceExtractor(object):
             # see _trim_malloc_arena()'s own comment for why this is
             # needed at all alongside the periodic session rebuild above.
             _trim_malloc_arena()
+
+        if skipped_changed:
+            settings.LOGGER.info(
+                f"reencode_missing_faces: skipped {skipped_changed} face(s) that changed mid-run."
+            )
 
     def _backfill_lvface_video_encodings(self, collection=None, max_runtime_seconds=None,
                                           shard_index=None, total_shards=None):

@@ -1027,6 +1027,14 @@ def sample_stride(fps):
 # Django/ONNX orchestration layer
 # ---------------------------------------------------------------------------
 
+# Every field VideoFaceExtractor._set_face_box_and_thumbnail() can change --
+# for callers saving with update_fields (face_manager/safe_save.py).
+BOX_AND_THUMBNAIL_FIELDS = [
+    'box_left', 'box_top', 'box_right', 'box_bottom', 'kps', 'det_score', 'relative_size',
+    'video_thumbnail_frame_seconds', 'face_thumbnail',
+]
+
+
 class VideoFaceExtractor(object):
     """One instance per batch run (reuses loaded models + the gallery
     cache across many videos, same convention as FaceExtractor/
@@ -1430,7 +1438,15 @@ class VideoFaceExtractor(object):
         )
         return duration
 
-    def _set_face_box_and_thumbnail(self, face, frame, box, kps, timestamp_seconds=None, det_score=None):
+    def _set_face_box_and_thumbnail(self, face, frame, box, kps, timestamp_seconds=None, det_score=None,
+                                    delete_replaced_thumbnail=True):
+        """Sets the box/kps/etc. on `face` and writes its new thumbnail
+        file; doesn't save the row. With delete_replaced_thumbnail=False
+        the previous thumbnail file is left in place and its path
+        returned (None if there's nothing to delete), so a caller can
+        delete it only once its save has actually committed -- deleting
+        first left a face pointing at a deleted file whenever the save
+        then failed (audit item H2)."""
         l, t, r, b = box
         img_h, img_w, _ = frame.shape
         face.box_left = max(1, int(l))
@@ -1511,10 +1527,13 @@ class VideoFaceExtractor(object):
         # a re-pick lands on a new random-suffixed filename, a safe
         # no-op when (as here) the filename never changed.
         if old_thumbnail_path and old_thumbnail_path != face.face_thumbnail.path:
+            if not delete_replaced_thumbnail:
+                return old_thumbnail_path
             try:
                 os.remove(old_thumbnail_path)
             except FileNotFoundError:
                 pass
+        return None
 
     def _compute_candidate_groups(self, video_obj: VideoFile, progress_cb=None):
         """The full detect->track->cluster->union-merge pipeline for one

@@ -72,19 +72,22 @@
 # here haven't changed and an existing value isn't stale the way a
 # FIXED face's always is.
 
+import os
 import signal
 import time
 
 import numpy as np
 from django.core.management.base import BaseCommand
+from django.db import transaction
 from django.db.models import Q
 
 import lvface
 from common.advisory_lock import advisory_lock
 from common.error_log import log_error
 from face_manager.models import Face
+from face_manager.safe_save import face_snapshot, save_face_if_unchanged
 from video_face_pipeline import (
-    VideoFaceExtractor, decode_face_thumbnail, extract_frame_near_timestamp, ffprobe_info,
+    BOX_AND_THUMBNAIL_FIELDS, VideoFaceExtractor, decode_face_thumbnail, extract_frame_near_timestamp, ffprobe_info,
     locate_confident_face_near_timestamp,
 )
 
@@ -98,6 +101,22 @@ SEARCH_WINDOW_SECONDS = 1.5
 # elsewhere (backfill_det_score.py's PER_IMAGE_TIMEOUT_SECONDS,
 # face_manager/tasks.py's PER_VIDEO_TIMEOUT_SECONDS).
 PER_FACE_TIMEOUT_SECONDS = 60
+
+# What this command's work depends on (face_manager/safe_save.py): a
+# geometry fix or an LVFace embedding computed from the stored box/kps is
+# stale if any of these changed mid-run. Deliberately not the name -- a
+# geometry fix is right whoever the face turns out to be.
+GEOMETRY_SNAPSHOT_FIELDS = [
+    'box_left', 'box_top', 'box_right', 'box_bottom', 'kps',
+    'video_thumbnail_frame_seconds', 'face_thumbnail',
+]
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
 
 
 class _FaceTimeout(Exception):
@@ -240,8 +259,19 @@ class Command(BaseCommand):
                 ffprobe_cache[filename] = ffprobe_info(filename)
             return ffprobe_cache[filename]
 
+        lvface_fields = [f'face_encoding_lvface_{size.lower()}' for size in lvface_sizes]
+        skipped_changed = []
+
         for face in qs.iterator(chunk_size=500):
             total += 1
+            # A run takes hours to days and its face list is read when it
+            # starts. Both saves below lock the row and skip the face if
+            # its geometry changed (or it was deleted) since then, and write
+            # only the fields this command changes -- a plain save() used
+            # to revert any name/validation/suggestion set in the meantime
+            # (audit item H2, face_manager/safe_save.py).
+            snapshot = face_snapshot(face, GEOMETRY_SNAPSHOT_FIELDS + lvface_fields)
+            geometry_snapshot = {k: snapshot[k] for k in GEOMETRY_SNAPSHOT_FIELDS}
             try:
                 signal.signal(signal.SIGALRM, _raise_face_timeout)
                 signal.alarm(PER_FACE_TIMEOUT_SECONDS)
@@ -326,7 +356,7 @@ class Command(BaseCommand):
                         confirmed_box, confirmed_kps, confirmed_score = redet
 
                         if lvface_sizes:
-                            any_lvface = False
+                            filled = []
                             for size in lvface_sizes:
                                 field = f'face_encoding_lvface_{size.lower()}'
                                 if getattr(face, field) is not None:
@@ -342,11 +372,14 @@ class Command(BaseCommand):
                                     continue
                                 if not dry_run:
                                     face.set_embedding(field, emb.tolist())
-                                any_lvface = True
-                            if any_lvface:
-                                ok_lvface_embedded += 1
-                                if not dry_run:
-                                    face.save()
+                                filled.append(field)
+                            if filled:
+                                if dry_run:
+                                    ok_lvface_embedded += 1
+                                elif save_face_if_unchanged(face, snapshot, filled):
+                                    ok_lvface_embedded += 1
+                                else:
+                                    skipped_changed.append(face.id)
                         continue
 
                     # Triage failed -- attempt a real fix.
@@ -381,11 +414,9 @@ class Command(BaseCommand):
                         continue
 
                     frame, new_box, new_kps, new_det_score, new_ts = result
-                    fixed += 1
-                    if not dry_run:
-                        extractor._set_face_box_and_thumbnail(
-                            face, frame, new_box, new_kps, timestamp_seconds=new_ts, det_score=new_det_score,
-                        )
+                    if dry_run:
+                        fixed += 1
+                    else:
                         new_embedding = extractor._encode_insightface(frame, new_kps)
                         face.set_embedding('face_encoding_512', new_embedding.tolist())
                         # frame/new_kps are already decoded for the fix above --
@@ -394,7 +425,7 @@ class Command(BaseCommand):
                         # a dedicated backfill (which doesn't exist for video
                         # faces anyway). Always overwrite: kps just changed, so
                         # any existing LVFace value is now stale.
-                        any_lvface = False
+                        filled = []
                         for size in lvface_sizes:
                             field = f'face_encoding_lvface_{size.lower()}'
                             try:
@@ -407,10 +438,32 @@ class Command(BaseCommand):
                             if emb is None:
                                 continue
                             face.set_embedding(field, emb.tolist())
-                            any_lvface = True
-                        if any_lvface:
-                            lvface_embedded += 1
-                        face.save()
+                            filled.append(field)
+
+                        # The new thumbnail file is only written once the
+                        # check passes, and the one it replaces is only
+                        # deleted once the save has committed -- so a
+                        # skipped or failed save never leaves the face
+                        # pointing at a deleted file.
+                        def write_box_and_thumbnail(face=face, frame=frame, new_box=new_box, new_kps=new_kps,
+                                                    new_ts=new_ts, new_det_score=new_det_score):
+                            replaced = extractor._set_face_box_and_thumbnail(
+                                face, frame, new_box, new_kps, timestamp_seconds=new_ts,
+                                det_score=new_det_score, delete_replaced_thumbnail=False,
+                            )
+                            if isinstance(replaced, str):
+                                transaction.on_commit(lambda path=replaced: _remove_quietly(path))
+
+                        if save_face_if_unchanged(
+                            face, geometry_snapshot,
+                            BOX_AND_THUMBNAIL_FIELDS + ['face_encoding_512'] + filled,
+                            before_save=write_box_and_thumbnail,
+                        ):
+                            fixed += 1
+                            if filled:
+                                lvface_embedded += 1
+                        else:
+                            skipped_changed.append(face.id)
                 finally:
                     signal.alarm(0)
             except _FaceTimeout:
@@ -438,7 +491,7 @@ class Command(BaseCommand):
                     f"{len(ok_ffprobe_failed)} ffprobe-failed, {len(ok_extract_failed)} extract-failed), "
                     f"{fixed} fixed ({lvface_embedded} w/ LVFace), {len(unresolved)} unresolved, "
                     f"{len(decode_failed)} decode-failed, {len(timed_out)} timed out, "
-                    f"{len(crashed)} crashed"
+                    f"{len(crashed)} crashed, {len(skipped_changed)} skipped (changed mid-run)"
                 )
 
         elapsed = time.time() - t0
@@ -453,6 +506,7 @@ class Command(BaseCommand):
             f"  {len(decode_failed)} decode/ffprobe failures.\n"
             f"  {len(timed_out)} timed out (>{PER_FACE_TIMEOUT_SECONDS}s) -- left untouched, safe to retry later.\n"
             f"  {len(crashed)} crashed on an unexpected error -- left untouched, logged below, safe to retry later.\n"
+            f"  {len(skipped_changed)} skipped because the face changed (or was deleted) while this run was working on it -- left as is; a later run retries it if it still needs it.\n"
             f"  ({missing_thumbnail_count} of the above had no thumbnail file on disk at all -- "
             f"routed straight into the real-fix path above instead of being left stuck.)"
         )
