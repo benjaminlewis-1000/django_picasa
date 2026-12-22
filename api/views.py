@@ -1785,21 +1785,34 @@ def _extract_video_face_frame_fast(face):
         return None
 
 
+NATIVE_SIZE = 'native'
+
+
 def _requested_render_box(params):
-    """(width, height) box for KeyedImageView's slideshow/rotation_preview
-    types: ?width= / ?height= if given (positive whole numbers), otherwise
-    a 4K landscape screen. Raises ValueError for anything else."""
-    def parse(name, default):
+    """Box for KeyedImageView's slideshow/rotation_preview types:
+    (width, height) from ?width= / ?height= if given, otherwise a 4K
+    landscape screen.
+
+    A width or height that's 0, negative, or not a whole number returns
+    NATIVE_SIZE instead: the photo at its own size, shrunk to the 4K cap
+    if it's bigger and never upscaled (per the user, 2026-12-20 -- no
+    error response for these, and never anything over the cap)."""
+    box = []
+    for name, default in (
+        ('width', settings.DEFAULT_RESOLUTION_WIDTH),
+        ('height', settings.DEFAULT_RESOLUTION_HEIGHT),
+    ):
         if name not in params:
-            return default
-        value = int(params[name])
+            box.append(default)
+            continue
+        try:
+            value = int(params[name])
+        except ValueError:
+            return NATIVE_SIZE
         if value <= 0:
-            raise ValueError(name)
-        return value
-    return (
-        parse('width', settings.DEFAULT_RESOLUTION_WIDTH),
-        parse('height', settings.DEFAULT_RESOLUTION_HEIGHT),
-    )
+            return NATIVE_SIZE
+        box.append(value)
+    return tuple(box)
 
 
 def _render_size(w, h, box_w, box_h):
@@ -1901,10 +1914,7 @@ class KeyedImageView(APIView):
         # (full_small, an already-small thumbnail). See _render_size().
         box = None
         if image_type in ('slideshow', 'rotation_preview'):
-            try:
-                box = _requested_render_box(params)
-            except ValueError:
-                return err_404('width and height must be positive whole numbers.')
+            box = _requested_render_box(params)
 
         if 'id' not in params.keys():
             return err_404('ID key not passed as parameter.')
@@ -2103,6 +2113,8 @@ class KeyedImageView(APIView):
         # pixels. A failed resize is an error, not a silent fallback to
         # the full-size original.
         w, h = image.size[:2]
+        if box == NATIVE_SIZE:
+            box = (w, h)  # own size: only the cap can shrink it
         if box is not None:
             target = _render_size(w, h, *box)
             if target != (w, h):

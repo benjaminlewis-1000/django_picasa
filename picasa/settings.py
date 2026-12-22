@@ -1089,7 +1089,8 @@ CLASSIFY_MODEL_PATH = '/code/face_manager/face_classifier/models'
 # (2026-12-20). Before, ?height= was unbounded: a huge value returned
 # full-resolution originals to anyone with the public slideshow key, or
 # allocated a multi-GB image and killed the worker; ?height=0 fell
-# through to the unresized original.
+# through to the unresized original. Now a 0/negative/non-numeric size
+# means "the photo's own size", still capped here (never upscaled).
 DEFAULT_RESOLUTION_WIDTH = 3840
 DEFAULT_RESOLUTION_HEIGHT = 2160
 MAX_RENDER_LONG_EDGE = 4096

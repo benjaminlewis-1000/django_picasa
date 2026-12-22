@@ -18,7 +18,7 @@ from rest_framework import status
 from rest_framework.test import APIClient
 
 from api.tests import ApiTestCase
-from api.views import _render_size, _slideshow_current_sig
+from api.views import NATIVE_SIZE, _render_size, _requested_render_box, _slideshow_current_sig
 
 LONG = settings.MAX_RENDER_LONG_EDGE
 PIXELS = settings.MAX_RENDER_PIXELS
@@ -106,11 +106,26 @@ class KeyedImageSizeCapTests(ApiTestCase):
     def test_portrait_screen_request(self):
         self.assertEqual(self._size(self._get('&width=2160&height=3840', w=3024, h=4032)), (2160, 2880))
 
-    def test_bad_sizes_are_rejected_not_served_full_size(self):
-        for query in ('&height=0', '&height=-5', '&height=abc', '&width=0', '&width=1.5'):
-            resp = self._get(query)
-            self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND, query)
-            self.assertNotEqual(resp.get('Content-Type'), 'image/jpeg', query)
+    BAD_SIZES = ('&height=0', '&height=-1', '&height=-5', '&height=abc', '&width=0', '&width=1.5',
+                 '&width=1920&height=0')
+
+    def test_bad_sizes_give_the_photo_at_its_own_size_capped_at_4k(self):
+        # No error response: a big photo comes back shrunk to the cap...
+        expected_big = _render_size(4032, 3024, 4032, 3024)
+        self.assertLessEqual(expected_big[0] * expected_big[1], PIXELS)
+        self.assertLess(expected_big[0], 4032)
+        # ...and a small one at exactly its own size, not upscaled.
+        for query in self.BAD_SIZES:
+            self.assertEqual(self._size(self._get(query)), expected_big, query)
+            self.assertEqual(self._size(self._get(query, w=800, h=600)), (800, 600), query)
+
+    def test_requested_render_box_parsing(self):
+        self.assertEqual(_requested_render_box({}), (3840, 2160))
+        self.assertEqual(_requested_render_box({'width': '1920'}), (1920, 2160))
+        self.assertEqual(_requested_render_box({'height': '1080'}), (3840, 1080))
+        for params in ({'height': '0'}, {'height': '-1'}, {'width': 'abc'}, {'height': ''},
+                       {'width': '1920', 'height': '0'}):
+            self.assertEqual(_requested_render_box(params), NATIVE_SIZE, params)
 
     def test_cap_applies_to_the_public_sig_path(self):
         sig = _slideshow_current_sig('image', self.image.id)
