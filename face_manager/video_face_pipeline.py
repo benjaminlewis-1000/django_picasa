@@ -26,6 +26,7 @@ from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import transaction
 from face_manager.models import Person, Face
+from face_manager.video_timeout import VideoProcessingTimeout
 from filepopulator.models import VideoFile
 from io import BytesIO
 from scipy.optimize import linear_sum_assignment
@@ -1060,6 +1061,10 @@ class VideoFaceExtractor(object):
 
         self.blank_face_person = Person.objects.get(person_name=settings.BLANK_FACE_NAME)
         self._face_assigner = None  # lazily built on first use, reused across videos
+        # Thumbnail files written by the current process_video() call, so
+        # discard_unreferenced_thumbnails() can clean up after a rollback.
+        # None outside process_video() -- other callers don't track.
+        self._written_thumbnail_names = None
 
     DET500M_PATH = '/root/.insightface/models/buffalo_s/det_500m.onnx'
 
@@ -1093,6 +1098,21 @@ class VideoFaceExtractor(object):
             self._face_assigner = faceAssigner()
             self._face_assigner.load_encodings()
         return self._face_assigner
+
+    def discard_unreferenced_thumbnails(self):
+        """Deletes thumbnail files the last process_video() call wrote that
+        no Face row refers to -- i.e. ones whose rows were rolled back
+        after a timeout or failure (audit item S1). A rollback removes the
+        rows but not the files. Safe to call more than once."""
+        written = getattr(self, '_written_thumbnail_names', None) or []
+        for name in written:
+            if Face.objects.filter(face_thumbnail=name).exists():
+                continue
+            try:
+                os.remove(Face._meta.get_field('face_thumbnail').storage.path(name))
+            except FileNotFoundError:
+                pass
+        self._written_thumbnail_names = []
 
     def _encode_insightface(self, frame, kps):
         kps_arr = np.array(kps, dtype=np.float32).reshape(5, 2)
@@ -1386,15 +1406,15 @@ class VideoFaceExtractor(object):
                 det_score=best_rep['det_score'], delete_replaced_thumbnail=False,
             )
             # A real CHECK-constraint-violating save() must not poison
-            # any OUTER transaction this ever runs inside (none exists
-            # today -- see tasks.py -- but a savepoint here costs
-            # nothing and makes this robust regardless of future
-            # callers, rather than depending on always being the
-            # outermost/only transaction).
+            # the OUTER transaction this runs inside (process_video()'s
+            # per-video transaction, audit item S1) -- the savepoint
+            # contains a failed save to just this statement.
             with transaction.atomic():
                 face.save(update_fields=BOX_AND_THUMBNAIL_FIELDS)
                 if isinstance(replaced, str):
                     transaction.on_commit(lambda path=replaced: _remove_file_quietly(path))
+        except VideoProcessingTimeout:
+            raise  # never swallowed -- see process_video()
         except Exception as e:
             # Real gap found 2026-11-09, investigating whether the
             # already-fixed (2026-11-08) face_kps_within_box_margin bug
@@ -1522,6 +1542,8 @@ class VideoFaceExtractor(object):
         temp_thumb.seek(0)
         thumb_filename = f'video{face.source_video_file_id}_group_{face.id or "new"}.jpg'
         face.face_thumbnail.save(thumb_filename, ContentFile(temp_thumb.read()), save=False)
+        if getattr(self, '_written_thumbnail_names', None) is not None:
+            self._written_thumbnail_names.append(face.face_thumbnail.name)
         temp_thumb.close()
 
         # Confirmed real, reproducible bug (2026-11-28, face 1128356;
@@ -1723,6 +1745,20 @@ class VideoFaceExtractor(object):
             return []
         progress_cb('classify_and_save')
 
+        # All of this video's faces are saved in one transaction (audit
+        # item S1): a timeout or crash partway through used to leave the
+        # faces saved so far in place, and the retry then created them a
+        # second time. On any failure the rows roll back and the thumbnail
+        # files this call wrote are deleted.
+        self._written_thumbnail_names = []
+        try:
+            with transaction.atomic():
+                return self._save_candidate_groups(video_obj, candidates, frame_pixels, fps)
+        except BaseException:
+            self.discard_unreferenced_thumbnails()
+            raise
+
+    def _save_candidate_groups(self, video_obj, candidates, frame_pixels, fps):
         created = []
         for cand in candidates:
             provisional = cand['provisional']
@@ -1752,6 +1788,8 @@ class VideoFaceExtractor(object):
                 # being the outermost transaction.
                 with transaction.atomic():
                     face.save()
+            except VideoProcessingTimeout:
+                raise  # never swallowed as a "bad candidate" -- see process_video()
             except Exception as e:
                 # One bad candidate (e.g. a box/kps combination the
                 # kps-clamp above didn't anticipate) must not discard

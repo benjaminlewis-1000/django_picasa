@@ -13,6 +13,7 @@ from face_manager.rotation_ml_audit import run_rotation_ml_audit_until_done
 from celery import shared_task
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.db import transaction
 from django.db.models import Q
 from django.utils.crypto import get_random_string
 from face_extract_encode import FaceExtractor
@@ -125,8 +126,9 @@ PER_VIDEO_TIMEOUT_CHECK_INTERVAL_SECONDS = 60
 MAX_VIDEO_TIMEOUT_RETRIES = 5
 
 
-class _VideoProcessingTimeout(Exception):
-    pass
+# Defined in face_manager/video_timeout.py so the pipeline can recognize
+# it too; this name is kept for the existing importers.
+from face_manager.video_timeout import VideoProcessingTimeout as _VideoProcessingTimeout  # noqa: E402
 
 
 def _contention_multiplier():
@@ -306,10 +308,10 @@ def process_video_faces(max_runtime_seconds=None, video_ids=None):
 
     max_runtime_seconds, if given, stops the loop (and releases the lock)
     once elapsed wall time exceeds it -- checked only *between* videos,
-    never mid-video, so a video's own Face-group creation is never
-    interrupted partway (which would otherwise risk duplicate Face rows
-    on a later retry, since isProcessed is only set True in the finally
-    block once a video's processing has actually finished). Used to run
+    never mid-video. (The per-video SIGALRM timeout below CAN interrupt a
+    video partway; each video's faces and its isProcessed mark are saved
+    in one transaction so that leaves nothing behind -- audit item S1.)
+    Used to run
     the full-library backfill in bounded windows (e.g. 2.5h) rather than
     pinning every core for days straight, with an external scheduler
     re-invoking this after a cooldown gap.
@@ -348,6 +350,12 @@ def process_video_faces(max_runtime_seconds=None, video_ids=None):
 
         from video_face_pipeline import VideoFaceExtractor
         extractor = VideoFaceExtractor()
+        # Load the classifier's gallery now, before any per-video timer is
+        # armed. It used to load lazily, on the first video's first face
+        # -- up to ~400s on a stale cache, counted against that one
+        # video's budget, after its first face was already saved (audit
+        # item S1).
+        extractor.face_assigner
         start_time = time.time()
         for video in unprocessed:
             if max_runtime_seconds is not None and (time.time() - start_time) >= max_runtime_seconds:
@@ -367,7 +375,32 @@ def process_video_faces(max_runtime_seconds=None, video_ids=None):
                     PER_VIDEO_TIMEOUT_CHECK_INTERVAL_SECONDS,
                 )
                 try:
-                    faces = extractor.process_video(video, progress_cb=_make_progress_callback())
+                    # All-or-nothing per video (audit item S1): every Face
+                    # this video gets, and its isProcessed mark, commit
+                    # together. A timeout, crash or worker kill partway
+                    # through leaves no faces behind, so the retry can't
+                    # create a second copy of them -- before this, each face
+                    # was committed as it was saved, and a timeout left
+                    # isProcessed=False with those faces still in place.
+                    with transaction.atomic():
+                        faces = extractor.process_video(video, progress_cb=_make_progress_callback())
+                        # Timer off before the bookkeeping, so it can't fire
+                        # between the faces and the processed mark.
+                        signal.setitimer(signal.ITIMER_REAL, 0, 0)
+                        _video_timeout_state.clear()
+                        video.isProcessed = True
+                        # Reset in case this video had previously timed out
+                        # a few times before eventually succeeding -- a
+                        # stale nonzero count would otherwise wrongly count
+                        # toward MAX_VIDEO_TIMEOUT_RETRIES if this video were
+                        # ever manually reset and reprocessed again.
+                        video.face_extraction_timeout_count = 0
+                        video.save()
+                except BaseException:
+                    # The rollback removed this attempt's Face rows but not
+                    # the thumbnail files it wrote.
+                    extractor.discard_unreferenced_thumbnails()
+                    raise
                 finally:
                     signal.setitimer(signal.ITIMER_REAL, 0, 0)
                     _video_timeout_state.clear()
@@ -434,16 +467,11 @@ def process_video_faces(max_runtime_seconds=None, video_ids=None):
                 video.save()
                 continue
 
+            # isProcessed and the timeout-count reset were saved together
+            # with the faces, inside the transaction above.
             settings.LOGGER.debug(
                 f"Video face extraction: {video.filename} -> {len(faces)} face group(s)."
             )
-            video.isProcessed = True
-            # Reset in case this video had previously timed out a few
-            # times before eventually succeeding -- a stale nonzero count
-            # would otherwise wrongly count toward MAX_VIDEO_TIMEOUT_RETRIES
-            # if this video were ever manually reset and reprocessed again.
-            video.face_extraction_timeout_count = 0
-            video.save()
 
             # A prior failure/timeout-giveup for this exact video is no
             # longer applicable now that it just succeeded -- auto-dismiss
