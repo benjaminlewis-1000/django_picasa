@@ -1793,25 +1793,19 @@ def _requested_render_box(params):
     (width, height) from ?width= / ?height= if given, otherwise a 4K
     landscape screen.
 
-    A width or height that's 0, negative, or not a whole number returns
-    NATIVE_SIZE instead: the photo at its own size, shrunk to the 4K cap
-    if it's bigger and never upscaled (per the user, 2026-12-20 -- no
-    error response for these, and never anything over the cap)."""
+    A width or height that's 0 or negative returns NATIVE_SIZE instead:
+    the photo at its own size, shrunk to the 4K cap if it's bigger and
+    never upscaled. Anything that isn't a whole number raises ValueError,
+    which the view turns into an error response. (Both per the user,
+    2026-12-20.)"""
     box = []
     for name, default in (
         ('width', settings.DEFAULT_RESOLUTION_WIDTH),
         ('height', settings.DEFAULT_RESOLUTION_HEIGHT),
     ):
-        if name not in params:
-            box.append(default)
-            continue
-        try:
-            value = int(params[name])
-        except ValueError:
-            return NATIVE_SIZE
-        if value <= 0:
-            return NATIVE_SIZE
-        box.append(value)
+        box.append(int(params[name]) if name in params else default)
+    if any(value <= 0 for value in box):
+        return NATIVE_SIZE
     return tuple(box)
 
 
@@ -1914,7 +1908,10 @@ class KeyedImageView(APIView):
         # (full_small, an already-small thumbnail). See _render_size().
         box = None
         if image_type in ('slideshow', 'rotation_preview'):
-            box = _requested_render_box(params)
+            try:
+                box = _requested_render_box(params)
+            except ValueError:
+                return err_404('width and height must be whole numbers.')
 
         if 'id' not in params.keys():
             return err_404('ID key not passed as parameter.')
