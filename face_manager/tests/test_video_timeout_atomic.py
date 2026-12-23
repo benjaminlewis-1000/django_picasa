@@ -65,6 +65,15 @@ class ProcessVideoAllOrNothingTests(TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_a_video_that_already_has_faces_is_refused(self):
+        # H7: extracting a video again without clearing its faces added a
+        # second set of them.
+        from video_face_pipeline import VideoAlreadyHasFaces
+        self.extractor.process_video(self.video)
+        with self.assertRaises(VideoAlreadyHasFaces):
+            self.extractor.process_video(self.video)
+        self.assertEqual(Face.objects.filter(source_video_file=self.video).count(), 3)
+
     def test_a_video_with_no_faces_reports_none_flagged(self):
         # flagged_face_ids is reset before the early return, so the task
         # can't re-raise the previous video's alert for this one.
@@ -221,14 +230,16 @@ class DedupeVideoFaceCopiesTests(TestCase):
         self.nathaniel = make_person("Nathaniel")
         self.other = make_person("Someone Else")
 
-    def _copy(self, declared_name=None, box_left=10, embedding=0.5, validated=False, rejected=None):
+    def _copy(self, declared_name=None, box_left=10, embedding=0.5, validated=False, rejected=None,
+              at=1.5, first=1.0, last=2.0, video=None):
         face = Face(
-            declared_name=declared_name or get_default_blank_person(), source_video_file=self.video,
-            box_left=box_left, box_top=10, box_right=50, box_bottom=50, kps=[30.0, 30.0] * 5,
-            video_first_timestamp_seconds=1.0, video_last_timestamp_seconds=2.0,
-            video_thumbnail_frame_seconds=1.5, validated=validated, rejected_fields=rejected,
+            declared_name=declared_name or get_default_blank_person(), source_video_file=video or self.video,
+            box_left=box_left, box_top=10, box_right=box_left + 40, box_bottom=50,
+            kps=[box_left + 20.0, 30.0] * 5,
+            video_first_timestamp_seconds=first, video_last_timestamp_seconds=last,
+            video_thumbnail_frame_seconds=at, validated=validated, rejected_fields=rejected,
         )
-        face.set_embedding('face_encoding_512', [embedding] * 512)
+        face.set_embedding('face_encoding_512', embedding if isinstance(embedding, list) else [embedding] * 512)
         face.face_thumbnail.save("copy.jpg", ContentFile(_tiny_jpeg_bytes(size=(30, 30))), save=False)
         face.save()
         return face
@@ -302,8 +313,37 @@ class DedupeVideoFaceCopiesTests(TestCase):
         self.assertEqual(list(Face.objects.filter(source_video_file=self.video).values_list('id', flat=True)), [a.id])
 
     def test_faces_that_are_not_copies_are_untouched(self):
-        self._copy(box_left=10)
-        self._copy(box_left=11)
+        self._copy(box_left=10, at=1.5)
+        self._copy(box_left=10, at=1.6)      # a different frame
+        self._copy(box_left=100, at=1.5)     # a different face in the same frame
+        self._copy(box_left=10, at=1.5, video=_video('dedupe_other'))  # another video
         out = self._run('--yes')
         self.assertIn('0 group(s)', out)
-        self.assertEqual(Face.objects.filter(source_video_file=self.video).count(), 2)
+        self.assertEqual(Face.objects.count(), 4)
+
+    def test_near_copies_collapse_and_the_survivor_covers_both_spans(self):
+        # H7: same frame, overlapping (not identical) box, different spans
+        # -- a brief second track snapped onto the face, or a second run.
+        long = self._copy(box_left=10, at=1.50, first=0.5, last=52.0)
+        brief = self._copy(declared_name=self.nathaniel, box_left=14, at=1.52, first=1.0, last=1.6)
+        self._run('--yes')
+        self.assertFalse(Face.objects.filter(pk=long.pk).exists())
+        brief.refresh_from_db()
+        self.assertEqual((brief.video_first_timestamp_seconds, brief.video_last_timestamp_seconds), (0.5, 52.0))
+
+    def test_same_person_embeddings_need_not_be_identical(self):
+        # Two groups' averages of the same face differ a little.
+        a = [0.5] * 512
+        b = [0.5] * 448 + [0.2] * 64
+        self._copy(embedding=a)
+        self._copy(embedding=b, box_left=12)
+        self._run('--yes')
+        self.assertEqual(Face.objects.filter(source_video_file=self.video).count(), 1)
+
+    def test_copies_chain_into_one_set(self):
+        # 1.50 ~ 1.54 ~ 1.58: each pair within 0.05 s of the next.
+        for at in (1.50, 1.54, 1.58):
+            self._copy(at=at)
+        out = self._run('--yes')
+        self.assertIn('1 group(s)', out)
+        self.assertEqual(Face.objects.filter(source_video_file=self.video).count(), 1)

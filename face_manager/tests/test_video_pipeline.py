@@ -807,6 +807,32 @@ class RedetectConfidenceFallbackTests(unittest.TestCase):
         result = self.extractor._redetect_full_frame_nearest(self.frame, (10, 10, 50, 50))
         self.assertIsNone(result)
 
+    def test_crop_prefers_the_face_on_the_track_over_a_more_confident_neighbour(self):
+        # H7: the padded crop can include a neighbouring face; picking the
+        # most confident one gave a brief second track that neighbour's
+        # face, so two groups shared a thumbnail. Crop coords == frame
+        # coords here (the padded crop starts at 0,0).
+        self.extractor.det10g_model = MagicMock()
+        self.extractor.det10g_model.detect.return_value = self._dets([
+            (50, 5, 90, 45, 0.95),   # neighbour beside the track's box
+            (12, 12, 48, 48, 0.6),   # on the track's box
+        ])
+        box_out, _, score_out = self.extractor._redetect_in_crop(self.frame, (10, 10, 50, 50))
+        self.assertAlmostEqual(box_out[0], 12, places=4)
+        self.assertAlmostEqual(score_out, 0.6, places=4)
+
+    def test_crop_with_only_a_neighbours_face_returns_none(self):
+        self.extractor.det10g_model = MagicMock()
+        self.extractor.det10g_model.detect.return_value = self._dets([(52, 5, 90, 45, 0.95)])
+        self.assertIsNone(self.extractor._redetect_in_crop(self.frame, (10, 10, 50, 50)))
+
+    def test_full_frame_fallback_rejects_a_confident_face_elsewhere(self):
+        # Used to return the nearest confident face however far away --
+        # someone else, if the track's own face isn't detectable.
+        self.extractor.det_model = MagicMock()
+        self.extractor.det_model.detect.return_value = self._dets([(80, 10, 120, 50, 0.95)])
+        self.assertIsNone(self.extractor._redetect_full_frame_nearest(self.frame, (10, 10, 50, 50)))
+
     def test_full_frame_fallback_returns_none_when_nothing_detected(self):
         self.extractor.det_model = MagicMock()
         self.extractor.det_model.detect.return_value = (

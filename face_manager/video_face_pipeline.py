@@ -109,6 +109,15 @@ REDETECT_PAD_PCT = 0.6
 # the bug is that it had no way to say "I don't actually know" when given
 # a bad starting point.
 REDETECT_MIN_SCORE = 0.5
+# A redetect must stay on its own track's face: the face it returns has to
+# overlap the track's box at least this much (same rule as
+# video_geometry.SAME_SUBJECT_MIN_IOU). Without it, a brief second track
+# beside someone's face -- an ear, a hand, a weak double detection --
+# redetected onto that neighbouring face, so two groups ended up with the
+# same thumbnail, and the second group's embedding was the neighbour's too
+# (audit item H7, 2026-12-23: 279 single-run duplicate clusters). The
+# track's own detection is used instead when nothing overlaps.
+REDETECT_MIN_TRACK_IOU = 0.3
 FACENET_INPUT_SIZE = 160
 # Cap on how many bytes of full decoded frames _detect_and_track will
 # opportunistically retain per video (see its own docstring/comment) --
@@ -118,6 +127,19 @@ FACENET_INPUT_SIZE = 160
 # compiled tape with near-continuous faces, which just falls back to the
 # pre-existing second-decode path instead of risking unbounded memory use.
 MAX_CACHED_FRAME_BYTES = 1_500_000_000
+
+
+def _best_overlapping_candidate(boxes, scores, track_box, min_score):
+    """Index of the candidate scoring at least min_score that overlaps
+    track_box most (at least REDETECT_MIN_TRACK_IOU), or None."""
+    best, best_iou = None, REDETECT_MIN_TRACK_IOU
+    for i in range(len(boxes)):
+        if scores[i] < min_score:
+            continue
+        iou = video_geometry.box_iou(boxes[i], track_box)
+        if iou >= best_iou:
+            best, best_iou = i, iou
+    return best
 
 
 def concise_db_error(e):
@@ -1036,6 +1058,10 @@ def sample_stride(fps):
 # Django/ONNX orchestration layer
 # ---------------------------------------------------------------------------
 
+class VideoAlreadyHasFaces(Exception):
+    pass
+
+
 def _remove_file_quietly(path):
     try:
         os.remove(path)
@@ -1157,21 +1183,17 @@ class VideoFaceExtractor(object):
         bboxes, kpss = self.det10g_model.detect(crop, max_num=0, metric='default')
         if bboxes.shape[0] == 0:
             return None
-        best = int(np.argmax(bboxes[:, 4]))
-        score_out = float(bboxes[best, 4])
-        if score_out < min_score:
-            # The padded crop (built around `box`, which may itself
-            # already be wrong -- see REDETECT_MIN_SCORE's own comment)
-            # didn't actually contain a real face confidently enough to
-            # trust. Returning None here (instead of this low-confidence
-            # candidate) lets the caller fall back to a full-frame
-            # re-search rather than silently accepting background noise
-            # as if it were a real detection.
+        full = bboxes[:, :4] + np.array([l2, t2, l2, t2])
+        # The confident candidate that overlaps the track's own box most
+        # -- not the most confident one, which can be a neighbouring face
+        # inside the padded crop (REDETECT_MIN_TRACK_IOU). A crop with no
+        # confident face on the track's box returns None: the box may
+        # itself be wrong (REDETECT_MIN_SCORE), and the caller falls back.
+        best = _best_overlapping_candidate(full, bboxes[:, 4], box, min_score)
+        if best is None:
             return None
-        box_out = [bboxes[best, 0] + l2, bboxes[best, 1] + t2,
-                   bboxes[best, 2] + l2, bboxes[best, 3] + t2]
         kps_out = (kpss[best] + np.array([l2, t2])).tolist()
-        return box_out, kps_out, score_out
+        return full[best].tolist(), kps_out, float(bboxes[best, 4])
 
     def _redetect_full_frame_nearest(self, frame, box, min_score=REDETECT_MIN_SCORE):
         """Fallback for when _redetect_in_crop() comes back empty-handed
@@ -1180,25 +1202,17 @@ class VideoFaceExtractor(object):
         just imprecise -- see REDETECT_MIN_SCORE), re-runs the lightweight
         detector across the WHOLE frame (fresh, full-image search, not
         restricted to any possibly-already-wrong region) and picks
-        whichever CONFIDENT candidate is spatially closest to `box` --
-        not simply the single highest-confidence face in the frame,
-        since another person may also be in frame and more prominent.
-        Returns None if nothing in the frame clears min_score at all."""
+        the CONFIDENT candidate that overlaps `box` most -- not simply the
+        single highest-confidence face in the frame, since another person
+        may also be in frame and more prominent. Returns None if no
+        confident face overlaps the track's box (REDETECT_MIN_TRACK_IOU):
+        a face elsewhere is someone else, not this track."""
         bboxes, kpss = self.det_model.detect(frame, max_num=0, metric='default')
         if bboxes.shape[0] == 0:
             return None
-        confident = bboxes[:, 4] >= min_score
-        if not confident.any():
+        nearest = _best_overlapping_candidate(bboxes[:, :4], bboxes[:, 4], box, min_score)
+        if nearest is None:
             return None
-        l, t, r, b = box
-        cx, cy = (l + r) / 2, (t + b) / 2
-        candidate_idxs = np.where(confident)[0]
-        centers = np.stack([
-            (bboxes[candidate_idxs, 0] + bboxes[candidate_idxs, 2]) / 2,
-            (bboxes[candidate_idxs, 1] + bboxes[candidate_idxs, 3]) / 2,
-        ], axis=1)
-        dists = np.linalg.norm(centers - np.array([cx, cy]), axis=1)
-        nearest = candidate_idxs[int(np.argmin(dists))]
         box_out = bboxes[nearest, :4].tolist()
         kps_out = kpss[nearest].tolist()
         score_out = float(bboxes[nearest, 4])
@@ -1776,6 +1790,17 @@ class VideoFaceExtractor(object):
         # with no faces doesn't report the previous video's.
         self.flagged_face_ids = []
         self._probe_cache = {}
+        # A second extraction of a video that still has faces adds a second
+        # set of them (audit item H7: 222 duplicate clusters span two runs,
+        # from older tools that re-ran extraction without clearing the old
+        # faces). Every current re-run path deletes them first; anything
+        # that doesn't is refused here, and the task records it as a
+        # failure with an alert.
+        existing = Face.objects.filter(source_video_file=video_obj).count()
+        if existing:
+            raise VideoAlreadyHasFaces(
+                f"video {video_obj.id} already has {existing} face(s); delete them before re-running "
+                f"extraction (process_video_faces(video_ids=[...]) does) so it doesn't add a second set")
         fps, frame_pixels, candidates = self._compute_candidate_groups(video_obj, progress_cb=progress_cb)
         if not candidates:
             return []
