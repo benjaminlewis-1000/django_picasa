@@ -33,6 +33,9 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
   - **Extraction** picks a clear frame when a face is first saved.
   - **The hourly re-encode sweep** checks every NULL-status video face before LVFace.
     `_set_face_box_and_thumbnail` resets the status, so anything re-boxed gets re-checked.
+    **Check only since 2026-12-23** (`video_geometry.SWEEP_SEARCHES = False`): its moves were
+    putting two groups from one moment on the same frame and box. A failing face is recorded
+    `unresolved` without moving it; `remediate_video_face_geometry` still searches by hand.
   - **Measured 2026-12-22:**
     - About 10% of video faces fail the check, and they're weak frames, not misplaced boxes.
     - With the same-subject rule, about a quarter of those have a clear frame nearby (fixed). The
@@ -44,9 +47,16 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
     `--recheck-status failed` retries them.
   - **Open:**
     - Unresolved, unnamed faces (many are junk) could become a frontend review queue -- not built.
-    - Video faces duplicating each other in the same frame -- not fixed. Found 2026-12-22: 527
-      same-instant overlapping pairs in 365 videos, 6 of them with two different names on one
-      face. The exact-copy `dedupe_video_face_copies` misses these.
+    - Video faces duplicating each other in the same frame: prevented at extraction and cleaned
+      up 2026-12-23 (`dedupe_video_face_copies` now matches same-frame overlapping copies; sets
+      with conflicting names are left for a person).
+    - **Proposed, not built (2026-12-23): re-pin every older video face** by re-running today's
+      extraction and reconciling the result onto the existing faces, keeping human decisions,
+      instead of more one-off fixes. Measured on 21 videos: ~0.9x real time (~5 days for the
+      library at the extraction cadence); 90% of old faces match one new group by thumbnail time
+      and box. The design saves the expensive compute per video and keeps applying a separate,
+      re-runnable step. Waiting on the user's decisions and a schema OK
+      (`VideoFile.face_pipeline_version`).
 - **TODO (2026-12-20): wire "confirm these deletions" into the frontend.** The removal-pass
   guard (`filepopulator/removal_guard.py`) holds off on deleting rows when a root is missing/
   empty, when more than half of a root vanishes, or when `REMOVAL_CONFIRM_COUNT` (500)+ files go
