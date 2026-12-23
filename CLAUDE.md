@@ -167,9 +167,17 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
   for the full write-up of what changed and why. Deployed same day: migration applied live,
   gunicorn/celery both restarted to pick up the new code, verified healthy (zero new
   `ApplicationError` entries since the restart, `check_schema_freshness()` clean, a live query
-  against the renamed column returns the correct type/count). **Still open**: a bake-in period
-  (just starting now that this is live), then -- only after a fresh backup -- dropping the 4
-  `_f32_legacy` columns to actually reclaim storage. LVFace-S/L are still stuck flat (~5% coverage,
+  against the renamed column returns the correct type/count). **DONE (2026-12-23): the 4
+  `_f32_legacy` columns were dropped** (migration `face_manager.0030`), after a 20-day bake-in.
+  Checked first:
+  - nothing read them (code, API, admin, scripts, client repos);
+  - no DB object depended on them;
+  - the only values held only there were 2,668 embeddings deliberately cleared from
+    confirmed-ignore faces.
+
+  They held about 2.4 GB of the 5.7 GB face table; `picasa_db_2026-12-23.tar.zst` and earlier
+  backups still contain them. The disk space only comes back when the table is rewritten (the
+  monthly vacuum swap, or `VACUUM FULL`). LVFace-S/L are still stuck flat (~5% coverage,
   nothing actively populating them beyond one-off investigation work) -- not blocking, unaffected
   by this cutover either way.
 - **LVFace-B threshold re-validated at scale (2026-11-10), and the earlier "<0.4% FPR" figure

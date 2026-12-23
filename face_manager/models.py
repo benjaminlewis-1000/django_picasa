@@ -261,8 +261,11 @@ class Face(models.Model):
     # original float32 ArrayField -- done via a plain `ALTER TABLE ...
     # RENAME COLUMN` (pure catalog metadata, no table rewrite) swapping
     # each field's already-fully-backfilled `_hv` mirror column into this
-    # name, and renaming the OLD float32 column aside to `_f32_legacy`
-    # (kept, not dropped yet -- see those fields' own comment below).
+    # name, and renaming the OLD float32 column aside to `_f32_legacy`.
+    # Those float32 copies were dropped on 2026-12-23 (migration 0030),
+    # after a 20-day bake-in: nothing read them, and every value only
+    # they held was an embedding deliberately cleared from a confirmed-
+    # ignore face (the dated backups from before the drop still have them).
     # Every call site that reads/writes these fields by their plain name
     # (the vast majority of the codebase) needed NO changes at all, since
     # the column identity/name never changed, only its underlying type --
@@ -304,30 +307,6 @@ class Face(models.Model):
     face_encoding_lvface_s = HalfVectorField(dimensions=512, blank=True, null=True)
     face_encoding_lvface_l = HalfVectorField(dimensions=512, blank=True, null=True)
 
-    # The ORIGINAL float32 data for the 4 fields above, renamed aside
-    # (not dropped) by the 2026-12-03 cutover -- an extra in-database
-    # safety net during the bake-in period, on top of the dated backup
-    # taken before the cutover migration ran. Nothing reads or writes
-    # these going forward; they exist purely so the cutover is cheaply
-    # reversible (another RENAME COLUMN swap) without needing a full
-    # restore, for as long as they're kept. A follow-up migration will
-    # drop them once the halfvec cutover has baked in -- see CLAUDE.md.
-    face_encoding_512_f32_legacy = ArrayField(
-                            SingleFloatField(),
-                            size=512, blank=True, null=True
-                        )
-    face_encoding_lvface_b_f32_legacy = ArrayField(
-                            SingleFloatField(),
-                            size=512, blank=True, null=True
-                        )
-    face_encoding_lvface_s_f32_legacy = ArrayField(
-                            SingleFloatField(),
-                            size=512, blank=True, null=True
-                        )
-    face_encoding_lvface_l_f32_legacy = ArrayField(
-                            SingleFloatField(),
-                            size=512, blank=True, null=True
-                        )
 
     # The 5 facial landmark points (left eye, right eye, nose, left mouth
     # corner, right mouth corner) InsightFace's detector produces, flattened
