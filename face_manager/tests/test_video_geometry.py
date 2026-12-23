@@ -227,6 +227,16 @@ class CheckAndFixTests(TestCase):
                          (12, 13.0, 'fixed'))
         self.assertIsNotNone(row.face_encoding_lvface_b)
 
+    def test_check_only_never_searches_or_moves(self):
+        self.models.check_det_model = _detector([])
+        with patch.object(video_geometry, 'find_clear_frame') as search:
+            outcome, detail = video_geometry.check_and_fix_video_face(self.face, self.models, {}, search=False)
+        search.assert_not_called()
+        self.assertEqual((outcome, detail), (video_geometry.UNRESOLVED, 'not searched'))
+        row = Face.objects.get(pk=self.face.pk)
+        self.assertEqual((row.box_left, row.video_thumbnail_frame_seconds, row.video_geometry_status),
+                         (10, 12.3, 'unresolved'))
+
     def test_unresolved_and_failed_write_only_the_status(self):
         self.models.check_det_model = _detector([])
         with patch.object(video_geometry, 'find_clear_frame', return_value=None), \
@@ -421,18 +431,34 @@ class SweepTests(TestCase):
         face.refresh_from_db()
         self.assertIsNone(face.video_geometry_status)
 
+    def test_the_sweep_only_checks_while_searching_is_paused(self):
+        # 2026-12-23: the sweep's moves were putting two groups on one
+        # frame and box, so it records a failing face without moving it.
+        self.assertFalse(video_geometry.SWEEP_SEARCHES)
+        self.extractor._video_geometry_models.check_det_model = _detector([])
+        face = _video_face(self.video)
+        with patch.object(video_geometry, 'find_clear_frame') as search:
+            self._sweep()
+        search.assert_not_called()
+        face.refresh_from_db()
+        self.assertEqual((face.video_geometry_status, face.box_left), ('unresolved', 10))
+        self.assertIsNotNone(face.face_encoding_lvface_b)
+
+    @patch.object(video_geometry, 'SWEEP_SEARCHES', True)
     def test_unresolved_face_is_recorded_not_alerted_and_still_gets_lvface(self):
         # No clear frame nearby is a property of the footage (back of a
         # head), not a failure; its box is still the best there is.
         self.extractor._video_geometry_models.check_det_model = _detector([])
         face = _video_face(self.video)
-        with patch.object(video_geometry, 'find_clear_frame', return_value=None):
+        with patch.object(video_geometry, 'find_clear_frame', return_value=None) as search:
             self._sweep()
+        search.assert_called_once()
         face.refresh_from_db()
         self.assertEqual(face.video_geometry_status, 'unresolved')
         self.assertIsNotNone(face.face_encoding_lvface_b)
         self.assertFalse(ApplicationError.objects.filter(source__startswith='face_manager.video_geometry').exists())
 
+    @patch.object(video_geometry, 'SWEEP_SEARCHES', True)
     def test_failed_face_raises_the_summary_alert_once(self):
         self.extractor._video_geometry_models.check_det_model = _detector([])
         face = _video_face(self.video)

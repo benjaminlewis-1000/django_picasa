@@ -62,6 +62,14 @@ SPAN_SLACK_SECONDS = 0.5
 # measured 2026-12-23: 18 of 100 found vs 26, for ~1 s less per face --
 # decoding the window costs more than detecting in it.
 PER_FACE_TIMEOUT_SECONDS = 60
+# The hourly sweep only checks for now (user, 2026-12-23). Its moves were
+# landing two groups from the same moment on one frame and box (two new
+# duplicate sets that day), and the plan is to re-pin every older video
+# face by re-running extraction instead of patching them one at a time.
+# A face that fails the check is recorded UNRESOLVED without a search;
+# remediate_video_face_geometry still searches when run by hand, and
+# extraction still picks a clear frame for new faces.
+SWEEP_SEARCHES = False
 
 OK = Face.VideoGeometryStatus.OK
 FIXED = Face.VideoGeometryStatus.FIXED
@@ -227,10 +235,12 @@ def _set_status_if_unchanged(face, status, snapshot):
     return bool(updated)
 
 
-def check_and_fix_video_face(face, models, ffprobe_cache, lvface_sizes=('B',), dry_run=False):
+def check_and_fix_video_face(face, models, ffprobe_cache, lvface_sizes=('B',), dry_run=False,
+                             search=True):
     """Checks one video face and, if its thumbnail isn't clear, moves it to
     a clear frame of the same subject. Returns (outcome, detail): outcome
-    is OK, FIXED, UNRESOLVED, FAILED or SKIPPED_CHANGED.
+    is OK, FIXED, UNRESOLVED, FAILED or SKIPPED_CHANGED. With search=False
+    it only checks: a face that fails is UNRESOLVED, and nothing is moved.
 
     A thumbnail outside the face's own appearance span (span_window)
     doesn't count as OK even if it's clear: the same spot can hold another
@@ -261,6 +271,8 @@ def check_and_fix_video_face(face, models, ffprobe_cache, lvface_sizes=('B',), d
 
     if face.video_thumbnail_frame_seconds is None:
         return give_up(FAILED, 'no thumbnail timestamp to search around')
+    if not search:
+        return give_up(UNRESOLVED, 'not searched')
     video = face.source_video_file
     old_box = (face.box_left, face.box_top, face.box_right, face.box_bottom)
     try:

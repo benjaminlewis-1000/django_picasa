@@ -1370,8 +1370,9 @@ class FaceExtractor(object):
         #
         # A video face is picked up if its thumbnail hasn't been checked
         # for a clear face yet (video_geometry_status NULL: saved before
-        # the check existed, or re-boxed since) -- checked, and moved to a
-        # clearer frame if needed, before anything else (audit item H6:
+        # the check existed, or re-boxed since) -- checked (and, unless
+        # video_geometry.SWEEP_SEARCHES is off, moved to a clearer frame if
+        # needed) before anything else (audit item H6:
         # LVFace used to be filled without looking, and the fix command
         # skipped anything that had LVFace). A checked face that's still
         # missing LVFace-B gets it through the existing path -- including
@@ -1671,6 +1672,7 @@ class FaceExtractor(object):
                 outcome, detail = video_geometry.check_and_fix_video_face(
                     face, models, ffprobe_cache,
                     lvface_sizes=('B',) if lvface_enabled else (),
+                    search=video_geometry.SWEEP_SEARCHES,
                 )
         except video_geometry.FaceCheckTimeout:
             outcome, detail = video_geometry.mark_failed(
