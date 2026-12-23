@@ -50,6 +50,14 @@ CHECK_CENTER_FRACTION = 0.7
 SAME_SUBJECT_MIN_IOU = 0.3
 SEARCH_WINDOW_SECONDS = 1.5
 SEARCH_MIN_SCORE = 0.5
+# A face's thumbnail must lie within its own appearance span (first..last
+# sampled appearance), give or take about one sampling interval (~0.33 s;
+# between samples the person may still be there). Outside it, the same
+# spot can hold a different group's face: on 2026-12-23 the sweep moved
+# face 1333928 (seen 11.23-11.89 s) to 10.16 s, onto face 1333924's
+# moment, making a new duplicate. 74 of 1,670 fixes had landed >= 0.7 s
+# outside their span.
+SPAN_SLACK_SECONDS = 0.5
 # Every frame of the window is tried (closest first). Trying every 3rd was
 # measured 2026-12-23: 18 of 100 found vs 26, for ~1 s less per face --
 # decoding the window costs more than detecting in it.
@@ -126,6 +134,13 @@ def frame_thumbnail_is_clear(frame, box, check_det):
     return thumbnail_has_clear_face(as_saved(VideoFaceExtractor._square_thumbnail(frame, box)), check_det)
 
 
+def span_window(first, last):
+    """(lo, hi) a face's thumbnail must lie in, or None if unknown."""
+    if first is None or last is None:
+        return None
+    return first - SPAN_SLACK_SECONDS, last + SPAN_SLACK_SECONDS
+
+
 def box_iou(a, b):
     ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
     iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
@@ -141,12 +156,14 @@ def same_subject_and_clear(old_box, check_det):
     return accept
 
 
-def find_clear_frame(video, target_seconds, old_box, models, probe):
+def find_clear_frame(video, target_seconds, old_box, models, probe, time_range=None):
     """Searches +/-SEARCH_WINDOW_SECONDS around target_seconds (closest
     first) for a frame where the same subject is clear. `models` needs
     det_model (search) and check_det_model (check); `probe` is
-    ffprobe_info()'s tuple for the video. Returns (frame, box, kps,
-    det_score, frame_seconds) or None. Raises on a read/decode failure."""
+    ffprobe_info()'s tuple for the video; `time_range` limits the search
+    to the face's own appearance span (span_window). Returns (frame, box,
+    kps, det_score, frame_seconds) or None. Raises on a read/decode
+    failure."""
     from video_face_pipeline import locate_confident_face_near_timestamp
     width, height, avg_fps, probed_field_order, rotation, color_transfer, sar_scale_width = probe
     field_order = video.field_order if video.field_order is not None else probed_field_order
@@ -155,7 +172,7 @@ def find_clear_frame(video, target_seconds, old_box, models, probe):
         models.det_model, SEARCH_MIN_SCORE, window_seconds=SEARCH_WINDOW_SECONDS,
         color_transfer=color_transfer, sar_scale_width=sar_scale_width,
         avg_fps=avg_fps, width=width, height=height,
-        accept=same_subject_and_clear(old_box, models.check_det_model),
+        accept=same_subject_and_clear(old_box, models.check_det_model), time_range=time_range,
     )
 
 
@@ -215,6 +232,10 @@ def check_and_fix_video_face(face, models, ffprobe_cache, lvface_sizes=('B',), d
     a clear frame of the same subject. Returns (outcome, detail): outcome
     is OK, FIXED, UNRESOLVED, FAILED or SKIPPED_CHANGED.
 
+    A thumbnail outside the face's own appearance span (span_window)
+    doesn't count as OK even if it's clear: the same spot can hold another
+    group's face then. The search stays inside the span.
+
     A fix rewrites box/kps/det_score/thumbnail/timestamp and recomputes
     the requested LVFace sizes from the new frame. face_encoding_512 is
     left alone: it's the average over the whole group's frames, a better
@@ -224,8 +245,11 @@ def check_and_fix_video_face(face, models, ffprobe_cache, lvface_sizes=('B',), d
     from video_face_pipeline import BOX_AND_THUMBNAIL_FIELDS, decode_face_thumbnail
 
     snapshot = face_snapshot(face, GEOMETRY_SNAPSHOT_FIELDS)
+    window = span_window(face.video_first_timestamp_seconds, face.video_last_timestamp_seconds)
+    ts = face.video_thumbnail_frame_seconds
+    in_span = window is None or ts is None or window[0] <= ts <= window[1]
     thumb = decode_face_thumbnail(face) if face.face_thumbnail else None
-    if thumb is not None and thumbnail_has_clear_face(thumb, models.check_det_model):
+    if in_span and thumb is not None and thumbnail_has_clear_face(thumb, models.check_det_model):
         if dry_run or _set_status_if_unchanged(face, OK, snapshot):
             return OK, None
         return SKIPPED_CHANGED, None
@@ -240,8 +264,11 @@ def check_and_fix_video_face(face, models, ffprobe_cache, lvface_sizes=('B',), d
     video = face.source_video_file
     old_box = (face.box_left, face.box_top, face.box_right, face.box_bottom)
     try:
-        found = find_clear_frame(video, face.video_thumbnail_frame_seconds, old_box, models,
-                                 _probe(video, ffprobe_cache))
+        # Centred on the nearest point of the face's own span, so a
+        # thumbnail that drifted outside it is searched for inside it.
+        target = ts if window is None else min(max(ts, window[0]), window[1])
+        found = find_clear_frame(video, target, old_box, models,
+                                 _probe(video, ffprobe_cache), time_range=window)
     except FaceCheckTimeout:
         raise
     except Exception as e:

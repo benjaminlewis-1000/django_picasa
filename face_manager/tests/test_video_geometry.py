@@ -160,6 +160,19 @@ class LocateAcceptTests(unittest.TestCase):
     def test_nothing_accepted_is_none(self):
         self.assertIsNone(self._run(lambda *a: False))
 
+    def test_time_range_limits_the_frames_considered(self):
+        from video_face_pipeline import _locate_confident_face_near_timestamp_ffmpeg
+        frames = [np.full((40, 40, 3), i, dtype=np.uint8) for i in range(3)]
+        det = MagicMock()
+        det.detect.return_value = (np.array([[5, 5, 35, 35, 0.9]], dtype=np.float32),
+                                   np.zeros((1, 5, 2), dtype=np.float32))
+        with patch('video_face_pipeline.ffmpeg_frame_iterator', return_value=iter(frames)):
+            result = _locate_confident_face_near_timestamp_ffmpeg(
+                '/fake.mp4', target_seconds=1.0, avg_fps=2.0, width=40, height=40,
+                field_order='progressive', old_box=(5, 5, 35, 35), det_model=det, min_score=0.5,
+                window_seconds=1.5, color_transfer='smpte2084', time_range=(0.4, 0.6))
+        self.assertEqual(result[4], 0.5)  # 1.0 is closer but outside the range
+
     def test_find_clear_frame_uses_the_guard(self):
         video = MagicMock(field_order=None, filename='/fake.mp4')
         models = MagicMock()
@@ -225,6 +238,20 @@ class CheckAndFixTests(TestCase):
         self.assertEqual((outcome, 'KeyError' in detail), ('failed', True))
         self.assertEqual(Face.objects.get(pk=self.face.pk).box_left, 10)
 
+    def test_a_clear_thumbnail_outside_the_faces_span_is_searched_within_it(self):
+        # 2026-12-23: a fix had moved face 1333928 (seen 11.23-11.89 s) to
+        # 10.16 s, onto another group's face.
+        self.models.check_det_model = _detector([CENTRED])
+        Face.objects.filter(pk=self.face.pk).update(
+            video_first_timestamp_seconds=20.0, video_last_timestamp_seconds=25.0)
+        self.face.refresh_from_db()  # thumbnail at 12.3 s: 7.2 s before the span
+        with patch.object(video_geometry, 'find_clear_frame', return_value=None) as search, \
+             patch.object(video_geometry, '_probe', return_value=None):
+            outcome, _ = video_geometry.check_and_fix_video_face(self.face, self.models, {})
+        self.assertEqual(outcome, video_geometry.UNRESOLVED)
+        self.assertEqual(search.call_args.args[1], 19.5)  # centred on the span's near edge
+        self.assertEqual(search.call_args.kwargs['time_range'], (19.5, 25.5))
+
     def test_status_skipped_if_the_box_changed_meanwhile(self):
         def detect(img, **kwargs):
             Face.objects.filter(pk=self.face.pk).update(box_left=11, box_right=51)
@@ -273,12 +300,13 @@ class ChooseThumbnailTests(unittest.TestCase):
         self.assertEqual((choice['status'], choice['seconds']), ('ok', 0.1))
 
     def test_no_clear_rep_searches_the_video_around_the_best_one(self):
-        cand = self._cand(2)
+        cand = dict(self._cand(2), first_sample=0, last_sample=10)
         found = (self.frames[5], [11, 11, 49, 49], [30.0, 30.0] * 5, 0.9, 0.4)
         with patch('video_face_pipeline.ffprobe_info', return_value='probe'), \
              patch.object(video_geometry, 'find_clear_frame', return_value=found) as search:
             choice = self.ext._choose_thumbnail(self.video, cand, self.frames, fps=10.0)
         self.assertEqual(search.call_args.args[1:4], (0.0, cand['thumbnail_order'][0]['box'], self.ext))
+        self.assertEqual(search.call_args.kwargs['time_range'], (-0.5, 1.5))  # the group's span, fps 10
         self.assertEqual((choice['status'], choice['rep'], choice['seconds']), ('ok', None, 0.4))
         self.assertIs(choice['frame'], self.frames[5])
 

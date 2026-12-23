@@ -868,7 +868,7 @@ def _nearest_confident_detection(arr, det_model, min_score, old_cx, old_cy):
 def _locate_confident_face_near_timestamp_ffmpeg(path, target_seconds, avg_fps, width, height,
                                                    field_order, old_box, det_model, min_score,
                                                    window_seconds, color_transfer,
-                                                   sar_scale_width=None, accept=None):
+                                                   sar_scale_width=None, accept=None, time_range=None):
     """HDR-source variant of locate_confident_face_near_timestamp()'s
     search -- same reasoning as _extract_frame_near_timestamp_ffmpeg
     (confirmed 2026-11-08, face 1146073: PyAV's own bundled libavfilter
@@ -907,6 +907,8 @@ def _locate_confident_face_near_timestamp_ffmpeg(path, target_seconds, avg_fps, 
         # window on some files; retry with a full sequential decode from
         # the start rather than trusting it twice.
         candidates = collect(0)
+    if time_range is not None:
+        candidates = [c for c in candidates if time_range[0] <= c[0] <= time_range[1]]
     if not candidates:
         return None
     candidates.sort(key=lambda c: abs(c[0] - target_seconds))
@@ -925,7 +927,7 @@ def locate_confident_face_near_timestamp(path, target_seconds, field_order, rota
                                           old_box, det_model, min_score,
                                           window_seconds=1.5, color_transfer=None,
                                           sar_scale_width=None, avg_fps=None,
-                                          width=None, height=None, accept=None):
+                                          width=None, height=None, accept=None, time_range=None):
     """Remediation helper for a video face whose stored box/kps don't
     actually bound a real face at its own target_seconds (see
     audit_video_face_geometry.py / CLAUDE.md's 2026-10-29 write-up) --
@@ -954,6 +956,9 @@ def locate_confident_face_near_timestamp(path, target_seconds, field_order, rota
     video_geometry.find_clear_frame() uses it to require the same subject
     (box overlap) and a thumbnail that passes the clear-face check --
     without it, "nearest confident face" can be a different person.
+    time_range=(lo, hi), if given, only considers frames in that span --
+    the face's own appearance span: outside it the same spot can belong
+    to a different group.
 
     HDR-tagged sources (color_transfer=smpte2084/arib-std-b67) are
     dispatched to _locate_confident_face_near_timestamp_ffmpeg() instead
@@ -971,7 +976,7 @@ def locate_confident_face_near_timestamp(path, target_seconds, field_order, rota
         return _locate_confident_face_near_timestamp_ffmpeg(
             path, target_seconds, avg_fps, width, height, field_order,
             old_box, det_model, min_score, window_seconds, color_transfer,
-            sar_scale_width, accept=accept,
+            sar_scale_width, accept=accept, time_range=time_range,
         )
 
     container = av.open(path)
@@ -1036,6 +1041,8 @@ def locate_confident_face_near_timestamp(path, target_seconds, field_order, rota
                 continue
             break
 
+        if time_range is not None:
+            candidates = [c for c in candidates if time_range[0] <= c[0] <= time_range[1]]
         if not candidates:
             return None
         candidates.sort(key=lambda c: abs(c[0] - target_seconds))
@@ -1869,7 +1876,9 @@ class VideoFaceExtractor(object):
             if video_obj.id not in probe_cache:
                 probe_cache[video_obj.id] = ffprobe_info(video_obj.filename)
             found = video_geometry.find_clear_frame(
-                video_obj, best['frame_idx'] / fps, best['box'], self, probe_cache[video_obj.id])
+                video_obj, best['frame_idx'] / fps, best['box'], self, probe_cache[video_obj.id],
+                time_range=video_geometry.span_window(cand['first_sample'] / fps, cand['last_sample'] / fps)
+                if 'first_sample' in cand else None)
         except VideoProcessingTimeout:
             raise
         except Exception as e:
