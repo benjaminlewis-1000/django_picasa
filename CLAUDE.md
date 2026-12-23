@@ -26,7 +26,9 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
 - **Video face thumbnails are checked for a clear face (2026-12-23, audit H6) -- how it works and
   what's open.** `Face.video_geometry_status` (NULL = not checked yet; ok / fixed / unresolved /
   failed), logic in `face_manager/video_geometry.py`.
-  - **Check:** det_10g finds a face scoring 0.5 or more, centred, in the 200px thumbnail.
+  - **Check:** det_10g finds a face scoring 0.5 or more, centred, in the 200px thumbnail. It runs
+    at both input sizes (128 and 640): at 640 alone it misses many faces that fill the
+    thumbnail, which made the first live sweep fail 31% of faces instead of about 10%.
   - **Fix:** search ±1.5 s for a frame where the *same subject* (box overlap) passes the check.
   - **Extraction** picks a clear frame when a face is first saved.
   - **The hourly re-encode sweep** checks every NULL-status video face before LVFace.
