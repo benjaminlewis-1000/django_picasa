@@ -292,6 +292,21 @@ class DedupeVideoFaceCopiesTests(TestCase):
         Face.objects.filter(pk=face.pk).update(face_encoding_512=None)
         return face
 
+    def test_copies_all_named_the_same_merge_even_if_embeddings_differ(self):
+        self._copy(declared_name=self.nathaniel, embedding=0.5)
+        f = self._copy(declared_name=self.nathaniel, embedding=0.5)
+        Face.objects.filter(pk=f.pk).update(face_encoding_512=[0.5] * 256 + [-0.5] * 256)
+        self._run('--yes')
+        self.assertEqual(Face.objects.filter(source_video_file=self.video).count(), 1)
+
+    def test_an_unreviewed_copy_that_looks_different_still_holds_a_named_set_back(self):
+        self._copy(declared_name=self.nathaniel, embedding=0.5)
+        f = self._copy(embedding=0.5)
+        Face.objects.filter(pk=f.pk).update(face_encoding_512=[0.5] * 256 + [-0.5] * 256)
+        out = self._run('--yes')
+        self.assertIn('embeddings differ', out)
+        self.assertEqual(Face.objects.filter(source_video_file=self.video).count(), 2)
+
     def test_an_ignore_decision_beats_an_unreviewed_copy(self):
         unreviewed = self._copy()  # created first: lowest id alone would keep it
         ignored = self._without_embedding(self._copy(declared_name=self._ignore()))

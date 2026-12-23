@@ -20,7 +20,9 @@ appearance span to cover all the copies, folds the others' rejected
 suggestions into it, and deletes the rest with Face.delete() so their
 thumbnail files go too.
 
-A set is left alone, and reported, if its copies carry conflicting
+A set whose copies are all named the same person is merged even if
+their embeddings differ: someone already decided. Otherwise a set is left
+alone, and reported, if its copies carry conflicting
 decisions -- tagged to different real people, or named on one copy and
 confirmed ignore on another -- or if two copies both have an embedding
 and they look like different people (cosine below MIN_IDENTITY_COSINE):
@@ -135,6 +137,13 @@ def find_copy_groups():
             continue
         if real_labels and any(i['person_name'] in HUMAN_IGNORE_NAMES for i in infos):
             yield survivor, losers, f"named {next(iter(real_labels))} on one copy and ignored on another"
+            continue
+        if len(real_labels) == 1 and all(_has_real_label(i['person_name']) for i in infos):
+            # Every copy named the same person: a human already decided
+            # they're one person, whatever the embeddings say (user,
+            # 2026-12-23) -- groups of one person at different angles can
+            # average out well under MIN_IDENTITY_COSINE.
+            yield survivor, losers, None
             continue
         with_embedding = [f for f in faces if f.face_encoding_512 is not None]
         sims = [_cosine(a.face_encoding_512, b.face_encoding_512)
