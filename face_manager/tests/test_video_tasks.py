@@ -64,6 +64,24 @@ class ProcessVideoFacesFailureTrackingTests(TestCase):
         self.assertIn("RuntimeError", self.video.face_extraction_error)
         self.assertIn("boom", self.video.face_extraction_error)
 
+    def test_success_raises_one_alert_for_faces_left_without_a_clear_thumbnail(self):
+        # Audit item H6: raised after the video's faces commit, linked to
+        # the video -- and a successful run's auto-dismiss of earlier
+        # extraction-failure alerts for the video doesn't swallow it.
+        from common.models import ApplicationError
+        from face_manager.tasks import process_video_faces
+        ApplicationError.objects.create(source='face_manager.tasks.process_video_faces',
+                                        message='earlier failure', related_video_id=self.video.id)
+        with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
+            MockExtractor.return_value.process_video.return_value = []
+            MockExtractor.return_value.flagged_face_ids = [111, 222]
+            process_video_faces()
+        self.assertTrue(ApplicationError.objects.get(message='earlier failure').dismissed)
+        alert = ApplicationError.objects.get(source='face_manager.video_geometry')
+        self.assertFalse(alert.dismissed)
+        self.assertEqual(alert.related_video_id, self.video.id)
+        self.assertIn('111, 222', alert.message)
+
     def test_success_leaves_tracking_fields_unset(self):
         from face_manager.tasks import process_video_faces
         with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:

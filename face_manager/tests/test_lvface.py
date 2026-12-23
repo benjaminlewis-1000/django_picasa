@@ -496,6 +496,10 @@ class ReencodeMissingFacesTests(TestCase):
         # these two test classes exercise different entry points
         # (reencode_missing_faces()'s own combined queryset here, vs.
         # _backfill_lvface_video_encodings() directly there).
+        # Already checked by default: these tests are about the LVFace
+        # path; an unchecked face goes through the geometry check first
+        # (face_manager/tests/test_video_geometry.py covers that).
+        overrides.setdefault('video_geometry_status', 'ok')
         from filepopulator.models import Directory, VideoFile
         directory, _ = Directory.objects.get_or_create(dir_path='/videos/reencode_combined_test')
         video_path = '/tmp/reencode_combined_test_video.mp4'

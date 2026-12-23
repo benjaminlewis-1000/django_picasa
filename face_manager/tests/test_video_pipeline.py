@@ -538,6 +538,11 @@ class ClassifyAndPickThumbnailFailureTests(TestCase):
             Face.objects.filter(pk=face.pk).update(poss_ident1=self.matched_person)
         fa.classify_unassigned.side_effect = _fake_classify
         self.extractor._face_assigner = fa  # face_assigner itself is a read-only lazy-build property
+        # The clear-thumbnail check (face_manager/video_geometry.py) sees a
+        # confident face centred in every thumbnail.
+        self.extractor.det10g_model = MagicMock()
+        self.extractor.det10g_model.detect.return_value = (
+            np.array([[70, 70, 130, 130, 0.9]], dtype=np.float32), None)
 
     def test_a_failed_repick_is_logged_and_does_not_raise(self):
         from common.models import ApplicationError
@@ -921,32 +926,31 @@ class AuditVideoFaceGeometryTests(TestCase):
 
 @override_settings(MEDIA_ROOT="/tmp/face_manager_test_media")
 class RemediateVideoFaceGeometryTests(TestCase):
-    """remediate_video_face_geometry -- combined triage+fix for video
-    faces whose box/kps don't bound a real face (2026-10-29, see
-    CLAUDE.md). Mocks VideoFaceExtractor (det10g_model.detect for
-    triage, _set_face_box_and_thumbnail/_encode_insightface for the
-    fix) and locate_confident_face_near_timestamp entirely -- this
-    command's own triage/dispatch/save logic is what's under test."""
+    """remediate_video_face_geometry -- the manual version of the hourly
+    sweep's video-face check (audit item H6, face_manager/video_geometry.py).
+    The detectors, ffprobe, the frame search and LVFace are mocked where
+    video_geometry imports them from; thumbnails are written for real."""
 
-    CMD_MODULE = 'face_manager.management.commands.remediate_video_face_geometry'
+    CLEAR = [(70, 70, 130, 130, 0.9)]  # confident, centred in a 200x200 thumbnail
+    FOUND = (np.zeros((480, 640, 3), dtype=np.uint8), [12, 12, 48, 48], [30.0, 30.0] * 5, 0.88, 12.5)
 
-    def _make_video_face(self, **overrides):
+    def _make_video_face(self, video=None, **overrides):
         from filepopulator.models import Directory, VideoFile
-        directory, _ = Directory.objects.get_or_create(dir_path='/videos/remediate_test')
-        video_path = '/tmp/remediate_test_video.mp4'
-        with open(video_path, 'wb') as f:
-            f.write(b'not a real video, existence is all this scan checks')
-        self.addCleanup(lambda: os.path.exists(video_path) and os.remove(video_path))
-        video = VideoFile.objects.create(filename=video_path, directory=directory, width=640, height=480)
+        if video is None:
+            directory, _ = Directory.objects.get_or_create(dir_path='/videos/remediate_test')
+            video_path = f'/tmp/remediate_test_video_{VideoFile.objects.count()}.mp4'
+            with open(video_path, 'wb') as f:
+                f.write(b'not a real video')
+            self.addCleanup(lambda: os.path.exists(video_path) and os.remove(video_path))
+            video = VideoFile.objects.create(filename=video_path, directory=directory, width=640, height=480,
+                                             duration_seconds=60.0)
         from face_manager.models import get_default_blank_person
         face = Face(
             declared_name=overrides.pop('declared_name', None) or get_default_blank_person(),
             source_video_file=video,
             box_left=10, box_top=10, box_right=50, box_bottom=50,
             video_thumbnail_frame_seconds=overrides.pop('video_thumbnail_frame_seconds', 12.3),
-            # Centered on the box above (not a fixed (1,1) placeholder)
-            # -- must satisfy the DB's centroid-based face_kps_within_
-            # box_margin constraint (face_manager/models.py).
+            # Centred on the box (face_kps_within_box_margin constraint).
             kps=[30.0, 30.0] * 5,
             **overrides,
         )
@@ -960,466 +964,215 @@ class RemediateVideoFaceGeometryTests(TestCase):
             if rows else np.zeros((0, 5), dtype=np.float32)
         return bboxes, None
 
-    def test_face_passing_triage_is_skipped_untouched(self):
-        face = self._make_video_face()
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.locate_confident_face_near_timestamp') as mock_locate:
-            MockExtractor.return_value.det10g_model.detect.return_value = self._dets([(70, 70, 130, 130, 0.9)])
+    def _run(self, *args, check=(), check_side_effect=None, found=None, ffprobe=None, lvface_value=0.6):
+        """check: the detection rows the thumbnail check sees (or
+        check_side_effect, per call); found: what the frame search returns."""
+        from video_face_pipeline import VideoFaceExtractor
+        with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor, \
+             patch('video_face_pipeline.ffprobe_info',
+                   **({'side_effect': ffprobe} if ffprobe else
+                      {'return_value': (640, 480, 30.0, 'progressive', 0, None, None)})) as mock_ffprobe, \
+             patch('video_face_pipeline.locate_confident_face_near_timestamp', return_value=found) as mock_locate, \
+             patch('lvface.embed_from_image_array',
+                   return_value=np.full(512, lvface_value, dtype=np.float32)) as mock_lvface:
+            ext = MockExtractor.return_value
+            if check_side_effect is not None:
+                ext.det10g_model.detect.side_effect = check_side_effect
+            else:
+                ext.det10g_model.detect.return_value = self._dets(list(check))
+            real = VideoFaceExtractor.__new__(VideoFaceExtractor)
+            ext._set_face_box_and_thumbnail.side_effect = (
+                lambda *a, **k: VideoFaceExtractor._set_face_box_and_thumbnail(real, *a, **k))
             out = io.StringIO()
-            call_command('remediate_video_face_geometry', stdout=out)
-        mock_locate.assert_not_called()
-        self.assertIn("1 already fine", out.getvalue())
+            with self.captureOnCommitCallbacks(execute=True):
+                call_command('remediate_video_face_geometry', *args, stdout=out)
+        self.mock_locate, self.mock_lvface, self.mock_ffprobe, self.ext = mock_locate, mock_lvface, mock_ffprobe, ext
+        return out.getvalue()
+
+    def test_clear_face_is_marked_ok_and_left_alone(self):
+        face = self._make_video_face()
+        out = self._run(check=self.CLEAR)
+        self.mock_locate.assert_not_called()
+        self.assertIn("1 ok", out)
         face.refresh_from_db()
+        self.assertEqual(face.video_geometry_status, 'ok')
         self.assertEqual(face.box_left, 10)
 
-    def test_face_already_lvface_embedded_is_skipped_by_default(self):
-        """Real fix (2026-10-30): this command has been killed and
-        relaunched many times across real deploys. Without this skip, a
-        restart re-walks the ENTIRE population from scratch every time
-        -- harmless for an 'already ok' face that's a cheap no-op either
-        way, but genuinely bad for a 'fixed' face, which gets its box/
-        kps/thumbnail/embedding unconditionally re-overwritten on every
-        single restart even though it was already correctly fixed.
-        Filtering on the existing face_encoding_lvface_b column (set by
-        either outcome) avoids ever reaching either path a second time
-        -- no new field/migration needed."""
-        already_done = self._make_video_face(face_encoding_lvface_b=[0.5] * 512)
-        not_yet_done = self._make_video_face()
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.locate_confident_face_near_timestamp') as mock_locate:
-            MockExtractor.return_value.det10g_model.detect.return_value = self._dets([(70, 70, 130, 130, 0.9)])
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', stdout=out)
-        # Only the not-yet-done face was even looked at -- a bare count
-        # check, not a substring-on-id check (a small sequential id like
-        # "2" is too easy to coincidentally match elsewhere in the
-        # output, e.g. "(first 20)").
-        self.assertIn("Checked 1 video face", out.getvalue())
-        already_done.refresh_from_db()
-        self.assertEqual(already_done.box_left, 10)  # genuinely untouched
+    def test_already_checked_faces_are_skipped_by_default(self):
+        # H6: "checked" is its own marker now, not "has LVFace".
+        self._make_video_face(video_geometry_status='ok', face_encoding_lvface_b=None)
+        self._make_video_face(video_geometry_status='unresolved')
+        unchecked = self._make_video_face(face_encoding_lvface_b=[0.5] * 512)
+        out = self._run(check=self.CLEAR)
+        self.assertIn("Checked 1 video face", out)
+        unchecked.refresh_from_db()
+        self.assertEqual(unchecked.video_geometry_status, 'ok')
 
-    def test_recheck_all_includes_already_embedded_faces(self):
-        already_done = self._make_video_face(face_encoding_lvface_b=[0.5] * 512)
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.locate_confident_face_near_timestamp') as mock_locate:
-            MockExtractor.return_value.det10g_model.detect.return_value = self._dets([(70, 70, 130, 130, 0.9)])
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', '--recheck-all', stdout=out)
-        self.assertIn("Checked 1 video face", out.getvalue())
+    def test_recheck_status_adds_those_statuses(self):
+        self._make_video_face(video_geometry_status='ok')
+        unresolved = self._make_video_face(video_geometry_status='unresolved')
+        out = self._run('--recheck-status', 'unresolved', check=self.CLEAR)
+        self.assertIn("Checked 1 video face", out)
+        unresolved.refresh_from_db()
+        self.assertEqual(unresolved.video_geometry_status, 'ok')
+
+    def test_unknown_recheck_status_is_refused(self):
+        self._make_video_face()
+        err = io.StringIO()
+        call_command('remediate_video_face_geometry', '--recheck-status', 'bogus', stdout=io.StringIO(), stderr=err)
+        self.assertIn("Unknown status", err.getvalue())
+
+    def test_recheck_all_includes_every_status(self):
+        self._make_video_face(video_geometry_status='ok')
+        self._make_video_face(video_geometry_status='fixed')
+        out = self._run('--recheck-all', check=self.CLEAR)
+        self.assertIn("Checked 2 video face", out)
 
     def test_video_ids_restricts_to_those_videos(self):
-        # Built for a targeted recheck of a known-HDR subset (2026-11-08)
-        # without re-walking the whole library under --recheck-all alone.
         target = self._make_video_face()
         other = self._make_video_face()
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.locate_confident_face_near_timestamp') as mock_locate:
-            MockExtractor.return_value.det10g_model.detect.return_value = self._dets([(70, 70, 130, 130, 0.9)])
-            out = io.StringIO()
-            call_command(
-                'remediate_video_face_geometry',
-                f'--video-ids={target.source_video_file_id}', stdout=out,
-            )
-        self.assertIn("Checked 1 video face", out.getvalue())
+        out = self._run(f'--video-ids={target.source_video_file_id}', check=self.CLEAR)
+        self.assertIn("Checked 1 video face", out)
         other.refresh_from_db()
-        self.assertEqual(other.box_left, 10)  # genuinely untouched
+        self.assertIsNone(other.video_geometry_status)
 
-    def test_ok_face_gets_second_check_and_lvface_from_real_frame(self):
-        """A triage-passed face now also gets a real (cheap) frame decode
-        -- a second, independent validation via _redetect_in_crop against
-        the real frame, and LVFace-B from the real frame + confirmed kps,
-        per the user's explicit request (2026-10-29)."""
-        face = self._make_video_face()
-        real_frame = np.ones((480, 640, 3), dtype=np.uint8) * 7
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.ffprobe_info',
-                   return_value=(640, 480, 30.0, 'progressive', 0, None, None)), \
-             patch(f'{self.CMD_MODULE}.extract_frame_near_timestamp', return_value=real_frame) as mock_extract, \
-             patch(f'{self.CMD_MODULE}.locate_confident_face_near_timestamp') as mock_locate, \
-             patch(f'{self.CMD_MODULE}.lvface') as mock_lvface:
-            mock_ext = MockExtractor.return_value
-            mock_ext.det10g_model.detect.return_value = self._dets([(70, 70, 130, 130, 0.9)])  # triage passes
-            mock_ext._redetect_in_crop.return_value = ([12, 12, 48, 48], [[1, 1]] * 5, 0.88)
-            mock_lvface.embed_from_image_array.return_value = np.full(512, 0.6, dtype=np.float32)
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', stdout=out)
-        mock_locate.assert_not_called()
-        mock_extract.assert_called_once()
-        # Regression (2026-10-30): extract_frame_near_timestamp() dispatches HDR-tagged
-        # sources to its ffmpeg-subprocess variant, which needs width/height explicitly
-        # (it has no container to read dimensions from the way the PyAV path does) --
-        # this command used to omit them entirely, crashing with
-        # TypeError('NoneType * NoneType') for every HDR-sourced "already ok" face, always
-        # silently swallowed by a bare except. Assert the real ffprobe'd dimensions are
-        # actually passed through, not just that the function was called at all.
-        self.assertEqual(mock_extract.call_args.kwargs.get('width'), 640)
-        self.assertEqual(mock_extract.call_args.kwargs.get('height'), 480)
-        mock_ext._redetect_in_crop.assert_called_once_with(real_frame, (10, 10, 50, 50))
-        mock_lvface.embed_from_image_array.assert_called_once_with(
-            real_frame, [[1, 1]] * 5, input_is_bgr=True, size='B',
-        )
-        self.assertIn("1 already fine (1 also got LVFace embeddings", out.getvalue())
+    def test_unclear_face_is_moved_to_the_clear_frame_found(self):
+        face = self._make_video_face(face_encoding_512=[0.7] * 512)
+        old_thumb = face.face_thumbnail.path
+        out = self._run(check=[], found=self.FOUND)
+        self.mock_locate.assert_called_once()
+        self.assertIn("1 moved to a clear frame", out)
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.6))
-        self.assertEqual(face.box_left, 10)  # box/kps genuinely unchanged, only LVFace was added
+        self.assertEqual(face.video_geometry_status, 'fixed')
+        self.assertEqual((face.box_left, face.box_top, face.box_right, face.box_bottom), (12, 12, 48, 48))
+        self.assertEqual(face.video_thumbnail_frame_seconds, 12.5)
+        self.assertAlmostEqual(face.det_score, 0.88, places=5)
+        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.6))  # recomputed from the new frame
+        self.assertEqual(face.face_encoding_512, halfvec_round(0.7))       # the group average is kept
+        self.assertFalse(os.path.exists(old_thumb))
+        self.assertTrue(os.path.exists(face.face_thumbnail.path))
 
-    def test_ok_face_hdr_source_does_not_crash_extract_frame_near_timestamp(self):
-        """Regression (2026-10-30): an HDR-tagged video (color_transfer
-        'arib-std-b67'/'smpte2084') makes extract_frame_near_timestamp()
-        dispatch to its ffmpeg-subprocess variant, which needs width/
-        height explicitly -- this command used to call it without them,
-        crashing with TypeError('NoneType * NoneType') for every single
-        HDR-sourced 'already ok' face, silently swallowed by a bare
-        except so it looked like simple skip-already-done behavior
-        rather than a real, systemic failure. Uses the REAL
-        extract_frame_near_timestamp()/dispatch logic (only
-        ffmpeg_frame_iterator itself is mocked, to avoid a real
-        subprocess), so this exercises the exact code path that crashed,
-        not a mock standing in for it."""
-        face = self._make_video_face()
-        real_frame = np.ones((480, 640, 3), dtype=np.uint8) * 7
-        # remediate_video_face_geometry.py imports video_face_pipeline as a BARE
-        # top-level module (`from video_face_pipeline import ...`), which this codebase
-        # also loads under `face_manager.video_face_pipeline` -- same file, but two
-        # distinct sys.modules entries with independent globals. Must patch the bare
-        # one, or the patch silently has no effect on the real dispatch path.
-        import video_face_pipeline as vfp_module
-        mock_iterator = MagicMock(return_value=iter([real_frame]))
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.ffprobe_info',
-                   return_value=(640, 480, 30.0, 'progressive', 0, 'arib-std-b67', None)), \
-             patch.object(vfp_module, 'ffmpeg_frame_iterator', mock_iterator), \
-             patch(f'{self.CMD_MODULE}.lvface') as mock_lvface:
-            mock_ext = MockExtractor.return_value
-            mock_ext.det10g_model.detect.return_value = self._dets([(70, 70, 130, 130, 0.9)])
-            mock_ext._redetect_in_crop.return_value = ([12, 12, 48, 48], [[1, 1]] * 5, 0.88)
-            mock_lvface.embed_from_image_array.return_value = np.full(512, 0.6, dtype=np.float32)
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', stdout=out)
-        # The real point of this test: the HDR dispatch path actually ran (no TypeError
-        # from frame_size = width * height * 3 with width/height missing) and reached
-        # the raw-pipe frame source with the REAL ffprobe'd dimensions, not None/None.
-        mock_iterator.assert_called()
-        call_args = mock_iterator.call_args_list[0]
-        self.assertEqual(call_args.args[1], 640)  # width
-        self.assertEqual(call_args.args[2], 480)  # height
-        self.assertEqual(out.getvalue().count('CRASH'), 0)
-        self.assertNotIn('TypeError', out.getvalue())
+    def test_search_is_given_the_same_subject_guard(self):
+        # The search's `accept` test is what stops it settling on a
+        # different person (tested itself in test_video_geometry.py).
+        self._make_video_face()
+        self._run(check=[], found=None)
+        self.assertIsNotNone(self.mock_locate.call_args.kwargs.get('accept'))
 
-    def test_ok_face_flagged_when_real_frame_check_disagrees(self):
-        """Triage passed on the stored thumbnail, but a real frame decode
-        finds nothing confident near the stored box -- flagged, not
-        auto-fixed, same discipline as 'unresolved'."""
+    def test_lvface_sizes_flag(self):
         face = self._make_video_face()
-        real_frame = np.ones((480, 640, 3), dtype=np.uint8) * 7
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.ffprobe_info',
-                   return_value=(640, 480, 30.0, 'progressive', 0, None, None)), \
-             patch(f'{self.CMD_MODULE}.extract_frame_near_timestamp', return_value=real_frame), \
-             patch(f'{self.CMD_MODULE}.lvface') as mock_lvface:
-            mock_ext = MockExtractor.return_value
-            mock_ext.det10g_model.detect.return_value = self._dets([(70, 70, 130, 130, 0.9)])
-            mock_ext._redetect_in_crop.return_value = None
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', stdout=out)
-        mock_lvface.embed_from_image_array.assert_not_called()
-        self.assertIn("1 disagreed on a second, real-frame check", out.getvalue())
-        self.assertIn(str(face.id), out.getvalue())
+        self._run('--lvface-sizes=', check=[], found=self.FOUND)
+        self.mock_lvface.assert_not_called()
         face.refresh_from_db()
+        self.assertEqual(face.video_geometry_status, 'fixed')
         self.assertIsNone(face.face_encoding_lvface_b)
 
-    def test_ok_face_lvface_skipped_if_already_set(self):
-        """Unlike a FIXED face (kps changed, always overwritten), an OK
-        face's box/kps haven't changed -- an existing LVFace value isn't
-        stale, so it's left alone rather than recomputed."""
-        face = self._make_video_face(face_encoding_lvface_b=[0.9] * 512)
-        real_frame = np.ones((480, 640, 3), dtype=np.uint8) * 7
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.ffprobe_info',
-                   return_value=(640, 480, 30.0, 'progressive', 0, None, None)), \
-             patch(f'{self.CMD_MODULE}.extract_frame_near_timestamp', return_value=real_frame), \
-             patch(f'{self.CMD_MODULE}.lvface') as mock_lvface:
-            mock_ext = MockExtractor.return_value
-            mock_ext.det10g_model.detect.return_value = self._dets([(70, 70, 130, 130, 0.9)])
-            mock_ext._redetect_in_crop.return_value = ([12, 12, 48, 48], [[1, 1]] * 5, 0.88)
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', stdout=out)
-        mock_lvface.embed_from_image_array.assert_not_called()
-        face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.9))
-
-    def test_ok_face_dry_run_does_not_save_lvface(self):
+    def test_no_clear_frame_is_unresolved_and_untouched(self):
         face = self._make_video_face()
-        real_frame = np.ones((480, 640, 3), dtype=np.uint8) * 7
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.ffprobe_info',
-                   return_value=(640, 480, 30.0, 'progressive', 0, None, None)), \
-             patch(f'{self.CMD_MODULE}.extract_frame_near_timestamp', return_value=real_frame), \
-             patch(f'{self.CMD_MODULE}.lvface') as mock_lvface:
-            mock_ext = MockExtractor.return_value
-            mock_ext.det10g_model.detect.return_value = self._dets([(70, 70, 130, 130, 0.9)])
-            mock_ext._redetect_in_crop.return_value = ([12, 12, 48, 48], [[1, 1]] * 5, 0.88)
-            mock_lvface.embed_from_image_array.return_value = np.full(512, 0.6, dtype=np.float32)
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', '--dry-run', stdout=out)
-        self.assertIn("1 also got LVFace embeddings", out.getvalue())
+        out = self._run(check=[], found=None)
+        self.assertIn("1 unresolved", out)
+        self.assertIn(str(face.id), out)
         face.refresh_from_db()
-        self.assertIsNone(face.face_encoding_lvface_b)
+        self.assertEqual(face.video_geometry_status, 'unresolved')
+        self.assertEqual(face.box_left, 10)
 
-    def test_ffprobe_cached_across_faces_sharing_one_video(self):
-        """Many faces on the same VideoFile shouldn't each shell out to
-        ffprobe separately."""
-        face1 = self._make_video_face()
-        video = face1.source_video_file
-        face2 = Face(
-            declared_name=face1.declared_name, source_video_file=video,
-            box_left=10, box_top=10, box_right=50, box_bottom=50,
-            video_thumbnail_frame_seconds=20.0, kps=[30.0, 30.0] * 5,
-        )
-        face2.face_thumbnail.save("thumb2.jpg", ContentFile(_tiny_jpeg_bytes(size=(200, 200))), save=False)
-        face2.save()
-        real_frame = np.ones((480, 640, 3), dtype=np.uint8) * 7
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.ffprobe_info',
-                   return_value=(640, 480, 30.0, 'progressive', 0, None, None)) as mock_ffprobe, \
-             patch(f'{self.CMD_MODULE}.extract_frame_near_timestamp', return_value=real_frame), \
-             patch(f'{self.CMD_MODULE}.lvface') as mock_lvface:
-            mock_ext = MockExtractor.return_value
-            mock_ext.det10g_model.detect.return_value = self._dets([(70, 70, 130, 130, 0.9)])
-            mock_ext._redetect_in_crop.return_value = ([12, 12, 48, 48], [[1, 1]] * 5, 0.88)
-            mock_lvface.embed_from_image_array.return_value = np.full(512, 0.6, dtype=np.float32)
-            call_command('remediate_video_face_geometry', stdout=io.StringIO())
-        mock_ffprobe.assert_called_once_with(video.filename)
-
-    def test_face_failing_triage_gets_fixed(self):
+    def test_dry_run_writes_nothing(self):
         face = self._make_video_face()
-        fake_frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.ffprobe_info',
-                   return_value=(640, 480, 30.0, 'progressive', 0, None, None)), \
-             patch(f'{self.CMD_MODULE}.locate_confident_face_near_timestamp') as mock_locate, \
-             patch(f'{self.CMD_MODULE}.lvface') as mock_lvface:
-            mock_ext = MockExtractor.return_value
-            mock_ext.det10g_model.detect.return_value = self._dets([])  # triage fails
-            mock_locate.return_value = (
-                fake_frame, [20, 20, 80, 80], [[0, 0]] * 5, 0.85, 12.5,
-            )
-            mock_ext._encode_insightface.return_value = np.full(512, 0.3, dtype=np.float32)
-            mock_lvface.embed_from_image_array.return_value = np.full(512, 0.4, dtype=np.float32)
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', stdout=out)
-        mock_locate.assert_called_once()
-        mock_ext._set_face_box_and_thumbnail.assert_called_once_with(
-            face, fake_frame, [20, 20, 80, 80], [[0, 0]] * 5, timestamp_seconds=12.5, det_score=0.85,
-            delete_replaced_thumbnail=False,
-        )
-        self.assertIn("1 fixed", out.getvalue())
+        out = self._run('--dry-run', check=[], found=self.FOUND)
+        self.assertIn("1 moved to a clear frame", out)
+        self.ext._set_face_box_and_thumbnail.assert_not_called()
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_512, halfvec_round(0.3))
+        self.assertEqual(face.box_left, 10)
+        self.assertIsNone(face.video_geometry_status)
 
-    def test_fixed_face_also_gets_lvface_embeddings_from_the_same_frame(self):
-        """The frame/kps are already decoded for the geometry fix -- LVFace-
-        B is (re)computed from that same frame by default, not left for a
-        separate (nonexistent, for video) backfill. --lvface-sizes can
-        widen this to S/L too, exercised here explicitly."""
-        face = self._make_video_face()
-        fake_frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.ffprobe_info',
-                   return_value=(640, 480, 30.0, 'progressive', 0, None, None)), \
-             patch(f'{self.CMD_MODULE}.locate_confident_face_near_timestamp') as mock_locate, \
-             patch(f'{self.CMD_MODULE}.lvface') as mock_lvface:
-            mock_ext = MockExtractor.return_value
-            mock_ext.det10g_model.detect.return_value = self._dets([])
-            mock_locate.return_value = (fake_frame, [20, 20, 80, 80], [[0, 0]] * 5, 0.85, 12.5)
-            mock_ext._encode_insightface.return_value = np.full(512, 0.3, dtype=np.float32)
-            mock_lvface.embed_from_image_array.side_effect = (
-                lambda frame, kps, input_is_bgr, size: np.full(512, {'S': 0.1, 'B': 0.2, 'L': 0.3}[size],
-                                                                 dtype=np.float32)
-            )
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', '--lvface-sizes=S,B,L', stdout=out)
-        self.assertEqual(mock_lvface.embed_from_image_array.call_count, 3)
-        for call in mock_lvface.embed_from_image_array.call_args_list:
-            args, kwargs = call
-            self.assertIs(args[0], fake_frame)
-            self.assertEqual(args[1], [[0, 0]] * 5)
-            self.assertTrue(kwargs['input_is_bgr'])
-        self.assertIn("1 also got LVFace embeddings", out.getvalue())
-        face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_s, halfvec_round(0.1))
-        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.2))
-        self.assertEqual(face.face_encoding_lvface_l, halfvec_round(0.3))
-
-    def test_lvface_sizes_can_be_restricted_via_flag(self):
-        face = self._make_video_face()
-        fake_frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.ffprobe_info',
-                   return_value=(640, 480, 30.0, 'progressive', 0, None, None)), \
-             patch(f'{self.CMD_MODULE}.locate_confident_face_near_timestamp') as mock_locate, \
-             patch(f'{self.CMD_MODULE}.lvface') as mock_lvface:
-            mock_ext = MockExtractor.return_value
-            mock_ext.det10g_model.detect.return_value = self._dets([])
-            mock_locate.return_value = (fake_frame, [20, 20, 80, 80], [[0, 0]] * 5, 0.85, 12.5)
-            mock_ext._encode_insightface.return_value = np.full(512, 0.3, dtype=np.float32)
-            mock_lvface.embed_from_image_array.return_value = np.full(512, 0.2, dtype=np.float32)
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', '--lvface-sizes=B', stdout=out)
-        mock_lvface.embed_from_image_array.assert_called_once()
-        self.assertEqual(mock_lvface.embed_from_image_array.call_args.kwargs['size'], 'B')
-        face.refresh_from_db()
-        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.2))
-        self.assertIsNone(face.face_encoding_lvface_s)
-        self.assertIsNone(face.face_encoding_lvface_l)
-
-    def test_unresolved_when_no_confident_match_anywhere(self):
-        face = self._make_video_face()
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.ffprobe_info',
-                   return_value=(640, 480, 30.0, 'progressive', 0, None, None)), \
-             patch(f'{self.CMD_MODULE}.locate_confident_face_near_timestamp', return_value=None):
-            MockExtractor.return_value.det10g_model.detect.return_value = self._dets([])
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', stdout=out)
-        self.assertIn("1 unresolved", out.getvalue())
-        self.assertIn(str(face.id), out.getvalue())
-        face.refresh_from_db()
-        self.assertEqual(face.box_left, 10)  # untouched
-
-    def test_dry_run_does_not_save(self):
-        face = self._make_video_face()
-        fake_frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.ffprobe_info',
-                   return_value=(640, 480, 30.0, 'progressive', 0, None, None)), \
-             patch(f'{self.CMD_MODULE}.locate_confident_face_near_timestamp') as mock_locate:
-            mock_ext = MockExtractor.return_value
-            mock_ext.det10g_model.detect.return_value = self._dets([])
-            mock_locate.return_value = (fake_frame, [20, 20, 80, 80], [[0, 0]] * 5, 0.85, 12.5)
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', '--dry-run', stdout=out)
-        mock_ext._set_face_box_and_thumbnail.assert_not_called()
-        self.assertIn("1 fixed", out.getvalue())
-        face.refresh_from_db()
-        self.assertEqual(face.box_left, 10)  # untouched despite being counted as "fixed"
-
-    def test_no_stored_timestamp_is_logged_as_an_error_not_tracked(self):
-        """Empirically doesn't happen in production (0/52,806 video faces
-        checked 2026-10-30 lacked a timestamp), so this is a defensive
-        guard, not a real population to track/retry -- logged via
-        log_error() and skipped, per the user's explicit call to trim
-        this branch down rather than keep treating it as a first-class
-        'unresolved' outcome."""
-        from common.models import ApplicationError
+    def test_no_stored_timestamp_is_failed(self):
         face = self._make_video_face(video_thumbnail_frame_seconds=None)
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.locate_confident_face_near_timestamp') as mock_locate:
-            MockExtractor.return_value.det10g_model.detect.return_value = self._dets([])
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', stdout=out)
-        mock_locate.assert_not_called()
-        self.assertNotIn("1 unresolved", out.getvalue())
-        self.assertTrue(
-            ApplicationError.objects.filter(
-                source='remediate_video_face_geometry', message__contains=str(face.id),
-            ).exists()
-        )
+        out = self._run(check=[])
+        self.mock_locate.assert_not_called()
+        self.assertIn("1 failed", out)
+        face.refresh_from_db()
+        self.assertEqual(face.video_geometry_status, 'failed')
 
-    def test_missing_thumbnail_file_does_not_abort_the_whole_run(self):
-        """Real bug found 2026-10-30: a missing thumbnail file on disk
-        (FileNotFoundError, genuinely reproduced here by deleting it)
-        crashed the ENTIRE multi-day production run, since only
-        _FaceTimeout was caught at the per-face level. Fixed originally
-        by catching any unexpected exception at the per-face level.
-
-        Real bug #2 found 2026-11-09: a missing thumbnail used to be a
-        permanent dead end (counted as decode_failed and skipped
-        forever, since nothing else ever regenerates the file -- see
-        the real ~54-face production population this caused, root-
-        caused to two concurrent runs of this command racing on
-        thumbnail replacement, now prevented by this command's own
-        advisory lock). Fixed by falling through to the real fix path
-        (which only needs the face's stored box, not the thumbnail) --
-        here that still lands in decode_failed, but for a DIFFERENT
-        reason now (ffprobe failing against this test's deliberately
-        garbage video file content), not because the missing thumbnail
-        was treated as unrecoverable on its own. Either way, the real
-        property this test guards (one bad face can't take down the
-        whole run) still holds."""
-        bad_face = self._make_video_face()
-        os.remove(bad_face.face_thumbnail.path)
-        good_face = self._make_video_face()
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor:
-            MockExtractor.return_value.det10g_model.detect.return_value = self._dets([(70, 70, 130, 130, 0.9)])
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', stdout=out)
-        self.assertIn("1 already fine", out.getvalue())
-        self.assertIn("1 decode/ffprobe failures", out.getvalue())
-        self.assertIn("1 of the above had no thumbnail file on disk at all", out.getvalue())
-        self.assertNotIn("1 crashed", out.getvalue())
-
-    def test_missing_thumbnail_gets_a_real_fix_attempt_instead_of_a_dead_end(self):
-        """Real bug found 2026-11-09 (see CLAUDE.md): a face whose
-        thumbnail file was deleted by a concurrent run (see the
-        advisory-lock tests below) used to be stuck as decode_failed
-        forever -- nothing else ever regenerates the file, and a face
-        that reaches this state on one run reaches it again on every
-        future run too. Confirms the real fix: a missing thumbnail now
-        routes into the exact same real-fix path a failed triage uses,
-        and a confident nearby detection genuinely resolves it (new
-        box/kps/thumbnail/embedding), not just a different-shaped
-        failure."""
+    def test_missing_thumbnail_file_gets_a_fix_attempt(self):
+        # A missing thumbnail (2026-11-09: ~54 faces, from two concurrent
+        # runs racing) has nothing to check, so it goes straight to the
+        # search, which writes a fresh thumbnail.
         face = self._make_video_face()
         os.remove(face.face_thumbnail.path)
-        real_frame = np.ones((480, 640, 3), dtype=np.uint8) * 7
-
-        def _fake_set_box_and_thumbnail(f, *a, **kw):
-            # The real _set_face_box_and_thumbnail() writes a brand new
-            # thumbnail file as part of fixing a face -- mocked out
-            # here, so simulate that one real side effect (a fresh file
-            # existing on disk) rather than leaving face_thumbnail
-            # pointing at the file this test already deleted, which
-            # would otherwise fail Face.save()'s own existence check
-            # for a reason that has nothing to do with what's under
-            # test here.
-            f.face_thumbnail.save("refixed.jpg", ContentFile(_tiny_jpeg_bytes(size=(200, 200))), save=False)
-
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.ffprobe_info',
-                   return_value=(640, 480, 30.0, 'progressive', 0, None, None)), \
-             patch(f'{self.CMD_MODULE}.locate_confident_face_near_timestamp',
-                   return_value=(real_frame, [12, 12, 48, 48], [[1, 1]] * 5, 0.88, 12.5)) as mock_locate, \
-             patch(f'{self.CMD_MODULE}.lvface') as mock_lvface:
-            mock_ext = MockExtractor.return_value
-            mock_ext._set_face_box_and_thumbnail.side_effect = _fake_set_box_and_thumbnail
-            mock_ext._encode_insightface.return_value = np.full(512, 0.4, dtype=np.float32)
-            mock_lvface.embed_from_image_array.return_value = np.full(512, 0.6, dtype=np.float32)
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', stdout=out)
-        mock_locate.assert_called_once()
-        mock_ext._set_face_box_and_thumbnail.assert_called_once_with(
-            face, real_frame, [12, 12, 48, 48], [[1, 1]] * 5, timestamp_seconds=12.5, det_score=0.88,
-            delete_replaced_thumbnail=False,
-        )
-        self.assertIn("1 fixed via a confident nearby detection", out.getvalue())
-        self.assertIn("1 of the above had no thumbnail file on disk at all", out.getvalue())
+        out = self._run(check=self.CLEAR, found=self.FOUND)
+        self.assertIn("1 moved to a clear frame", out)
         face.refresh_from_db()
-        self.assertEqual(face.face_encoding_512, halfvec_round(0.4))
-        self.assertEqual(face.face_encoding_lvface_b, halfvec_round(0.6))
+        self.assertTrue(os.path.exists(face.face_thumbnail.path))
+
+    def test_unreadable_video_is_failed_and_the_run_continues(self):
+        bad = self._make_video_face()
+        good = self._make_video_face()
+
+        def ffprobe(path):
+            if path == bad.source_video_file.filename:
+                raise KeyError('streams')
+            return (640, 480, 30.0, 'progressive', 0, None, None)
+
+        out = self._run(check=[], found=None, ffprobe=ffprobe)
+        self.assertIn("1 failed", out)
+        self.assertIn("KeyError", out)
+        self.assertIn("1 unresolved", out)
+        bad.refresh_from_db()
+        good.refresh_from_db()
+        self.assertEqual(bad.video_geometry_status, 'failed')
+        self.assertEqual(good.video_geometry_status, 'unresolved')
+
+    def test_ffprobe_once_per_video(self):
+        face = self._make_video_face()
+        self._make_video_face(video=face.source_video_file)
+        self._run(check=[], found=None)
+        self.mock_ffprobe.assert_called_once_with(face.source_video_file.filename)
+
+    def test_unexpected_error_on_one_face_does_not_abort_the_run(self):
+        bad = self._make_video_face()
+        good = self._make_video_face()
+        out = self._run(check_side_effect=[RuntimeError("boom"), self._dets(self.CLEAR)])
+        self.assertIn("1 failed", out)
+        self.assertIn("RuntimeError", out)
+        self.assertIn("1 ok", out)
+        bad.refresh_from_db()
+        self.assertEqual(bad.video_geometry_status, 'failed')
+
+    def test_timeout_marks_the_face_failed(self):
+        from face_manager import video_geometry
+        face = self._make_video_face()
+        with patch.object(video_geometry, 'check_and_fix_video_face',
+                          side_effect=video_geometry.FaceCheckTimeout()):
+            out = self._run()
+        self.assertIn("1 failed", out)
+        self.assertIn("timed out", out)
+        face.refresh_from_db()
+        self.assertEqual(face.video_geometry_status, 'failed')
+
+    def test_failed_faces_raise_the_sweep_alert_unresolved_do_not(self):
+        from common.models import ApplicationError
+        self._make_video_face()
+        self._run(check=[], found=None)
+        self.assertFalse(ApplicationError.objects.filter(source='face_manager.video_geometry.sweep').exists())
+        self._make_video_face()
+        self._run(check=[], ffprobe=KeyError('streams'))
+        alert = ApplicationError.objects.get(source='face_manager.video_geometry.sweep', dismissed=False)
+        self.assertIn("1 face(s) in 1 video(s)", alert.message)
+
+    def test_list_shows_undecided_faces_with_that_status_only(self):
+        flagged = self._make_video_face(video_geometry_status='unresolved')
+        named = self._make_video_face(video_geometry_status='unresolved', declared_name=make_person('Named'))
+        self._make_video_face(video_geometry_status='failed')
+        out = io.StringIO()
+        call_command('remediate_video_face_geometry', '--list', 'unresolved', stdout=out)
+        self.assertIn("1 unresolved face(s) in 1 video(s)", out.getvalue())
+        self.assertIn(f"face {flagged.id}: unresolved", out.getvalue())
+        self.assertNotIn(f"face {named.id}:", out.getvalue())
 
     def test_concurrent_run_is_skipped_not_raced(self):
-        """Real bug this whole fix exists for (2026-11-09, see CLAUDE.md):
-        a library-wide run and a second, --video-ids-targeted run of
-        this same command were launched concurrently and raced on
-        thumbnail replacement for faces both touched, permanently
-        orphaning ~54 faces' thumbnail files. A named advisory lock
-        (same convention as find_and_encode_faces()/add_from_root_dir())
-        makes a second concurrent invocation skip immediately instead.
-        A genuinely separate DB connection (not just a second
-        `with advisory_lock(...)` on the same one, which Postgres
-        advisory locks are reentrant for per-session) is needed to
-        simulate real contention."""
+        """2026-11-09: two concurrent runs raced on thumbnail replacement.
+        A second invocation skips while another holds the lock (a separate
+        DB connection, since advisory locks are reentrant per session)."""
         face = self._make_video_face()
         cfg = connection.settings_dict
         other_conn = psycopg2.connect(
@@ -1432,36 +1185,13 @@ class RemediateVideoFaceGeometryTests(TestCase):
         with other_conn.cursor() as cur:
             cur.execute("SELECT pg_try_advisory_lock(%s)", [key])
             self.assertTrue(cur.fetchone()[0])
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD_MODULE}.locate_confident_face_near_timestamp') as mock_locate:
-            MockExtractor.assert_not_called()
+        with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
             out = io.StringIO()
             call_command('remediate_video_face_geometry', stdout=out)
-        mock_locate.assert_not_called()
         MockExtractor.assert_not_called()
-        self.assertIn("already holds the lock", out.getvalue())
+        self.assertIn("holds the lock", out.getvalue())
         face.refresh_from_db()
-        self.assertEqual(face.box_left, 10)  # genuinely untouched
-
-    def test_unexpected_error_on_one_face_does_not_abort_the_whole_run(self):
-        """A genuinely unexpected failure (not a missing/undecodable
-        thumbnail -- that's decode_failed now, see the test above) still
-        must not abort the whole run -- same 'one bad item can't kill
-        the batch' discipline, exercised here via a real exception from
-        the detector itself rather than the thumbnail-decode step."""
-        bad_face = self._make_video_face()
-        good_face = self._make_video_face()
-        with patch(f'{self.CMD_MODULE}.VideoFaceExtractor') as MockExtractor:
-            mock_ext = MockExtractor.return_value
-            mock_ext.det10g_model.detect.side_effect = [
-                RuntimeError("boom"), self._dets([(70, 70, 130, 130, 0.9)]),
-            ]
-            out = io.StringIO()
-            call_command('remediate_video_face_geometry', stdout=out)
-        self.assertIn("1 crashed", out.getvalue())
-        self.assertIn(str(bad_face.id), out.getvalue())
-        self.assertIn("RuntimeError", out.getvalue())
-        self.assertIn("1 already fine", out.getvalue())
+        self.assertIsNone(face.video_geometry_status)
 
 
 @tag("slow")

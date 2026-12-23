@@ -484,8 +484,16 @@ def process_video_faces(max_runtime_seconds=None, video_ids=None):
             from common.models import ApplicationError
             from django.utils import timezone
             ApplicationError.objects.filter(
+                source='face_manager.tasks.process_video_faces',
                 related_video_id=video.id, dismissed=False,
             ).update(dismissed=True, dismissed_at=timezone.now())
+
+            # New faces that got no clear thumbnail (audit item H6) -- one
+            # alert for the video, raised only now that its faces committed.
+            from face_manager import video_geometry
+            flagged = getattr(extractor, 'flagged_face_ids', None)
+            if isinstance(flagged, list) and flagged:
+                video_geometry.alert_new_video_faces(video, flagged)
 
 @shared_task(ignore_result=True, name='face_manager.reencode')
 def reencode_missing_faces():

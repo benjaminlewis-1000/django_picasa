@@ -5,9 +5,11 @@ from django.db.models import F, Q
 from django.db.models.expressions import RawSQL
 from face_manager.models import Person, Face
 from face_manager.safe_save import face_snapshot, save_face_if_unchanged
+from face_manager import video_geometry
 from filepopulator.models import ImageFile, below_collection_floor
 from insightface.app import FaceAnalysis
 import ctypes
+from collections import Counter
 import django
 from django.core.files.base import ContentFile
 from insightface.data import get_image as ins_get_image
@@ -1365,12 +1367,25 @@ class FaceExtractor(object):
         # problem). collection is image-only (no PhotoCollection
         # concept for video, see CLAUDE.md), so a collection-scoped
         # call never includes video, same as before this change.
+        #
+        # A video face is picked up if its thumbnail hasn't been checked
+        # for a clear face yet (video_geometry_status NULL: saved before
+        # the check existed, or re-boxed since) -- checked, and moved to a
+        # clearer frame if needed, before anything else (audit item H6:
+        # LVFace used to be filled without looking, and the fix command
+        # skipped anything that had LVFace). A checked face that's still
+        # missing LVFace-B gets it through the existing path -- including
+        # UNRESOLVED ones (no clearer frame exists; their box is still the
+        # best there is), but not FAILED ones (their video can't be read).
         video_q = None
-        if lvface_enabled and collection is None:
-            video_q = Q(
-                source_video_file__isnull=False, face_encoding_lvface_b__isnull=True,
-                kps__isnull=False, video_thumbnail_frame_seconds__isnull=False,
-            )
+        if collection is None:
+            video_q = Q(source_video_file__isnull=False, video_geometry_status__isnull=True)
+            if lvface_enabled:
+                video_q |= Q(
+                    source_video_file__isnull=False, face_encoding_lvface_b__isnull=True,
+                    kps__isnull=False, video_thumbnail_frame_seconds__isnull=False,
+                    video_geometry_status__in=video_geometry.LVFACE_ELIGIBLE,
+                )
 
         faces_to_process = Face.objects.filter(
             image_q if video_q is None else (image_q | video_q)
@@ -1401,6 +1416,7 @@ class FaceExtractor(object):
         processed_count = 0
         skipped_changed = 0
         ffprobe_cache = {}
+        geometry_outcomes = Counter()
 
         for face in faces_to_process:
             if lvface_max_runtime_seconds is not None and (time.time() - start_time) >= lvface_max_runtime_seconds:
@@ -1411,7 +1427,17 @@ class FaceExtractor(object):
                 break
 
             if face.source_video_file_id is not None:
-                if self._reencode_one_video_face(face, ffprobe_cache) is False:
+                if face.video_geometry_status is None:
+                    outcome = self._check_video_face_geometry(face, ffprobe_cache, lvface_enabled)
+                    geometry_outcomes[outcome] += 1
+                    if outcome == video_geometry.SKIPPED_CHANGED:
+                        skipped_changed += 1
+                needs_video_lvface = (
+                    lvface_enabled and face.video_geometry_status in video_geometry.LVFACE_ELIGIBLE
+                    and face.face_encoding_lvface_b is None and face.kps is not None
+                    and face.video_thumbnail_frame_seconds is not None
+                )
+                if needs_video_lvface and self._reencode_one_video_face(face, ffprobe_cache) is False:
                     skipped_changed += 1
                 _trim_malloc_arena()
                 continue
@@ -1621,6 +1647,45 @@ class FaceExtractor(object):
             settings.LOGGER.info(
                 f"reencode_missing_faces: skipped {skipped_changed} face(s) that changed mid-run."
             )
+        if geometry_outcomes:
+            settings.LOGGER.info(f"reencode_missing_faces: video face checks this run: {dict(geometry_outcomes)}")
+        if video_q is not None:
+            video_geometry.refresh_alerts(
+                newly_flagged=geometry_outcomes[video_geometry.FAILED]
+            )
+
+    @property
+    def video_geometry_models(self):
+        """The two detectors the video-face check needs, loaded on first use."""
+        if getattr(self, '_video_geometry_models', None) is None:
+            self._video_geometry_models = video_geometry.load_geometry_models()
+        return self._video_geometry_models
+
+    def _check_video_face_geometry(self, face, ffprobe_cache, lvface_enabled):
+        """One video face through video_geometry's check-and-fix, bounded by
+        a per-face timeout (a timeout marks it FAILED, so a video that
+        reliably hangs isn't retried every hour). Returns the outcome."""
+        models = self.video_geometry_models  # loaded outside the per-face timeout
+        try:
+            with video_geometry.face_timeout(video_geometry.PER_FACE_TIMEOUT_SECONDS):
+                outcome, detail = video_geometry.check_and_fix_video_face(
+                    face, models, ffprobe_cache,
+                    lvface_sizes=('B',) if lvface_enabled else (),
+                )
+        except video_geometry.FaceCheckTimeout:
+            outcome, detail = video_geometry.mark_failed(
+                face, f'timed out after {video_geometry.PER_FACE_TIMEOUT_SECONDS}s')
+        except Exception as e:
+            # Unexpected (check_and_fix handles read/search failures itself).
+            # FAILED rather than left unchecked, so a bug can't retry the
+            # same faces every hour; FAILED faces are counted in the sweep's
+            # alert, and remediate_video_face_geometry --recheck-status
+            # failed retries them once fixed.
+            settings.LOGGER.error(f"video face {face.id}: geometry check crashed: {e}", exc_info=True)
+            outcome, detail = video_geometry.mark_failed(face, f'{type(e).__name__}: {e}')
+        if outcome == video_geometry.FAILED:
+            settings.LOGGER.warning(f"video face {face.id}: geometry check failed: {detail}")
+        return outcome
 
     def _backfill_lvface_video_encodings(self, collection=None, max_runtime_seconds=None,
                                           shard_index=None, total_shards=None):

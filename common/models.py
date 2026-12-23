@@ -36,8 +36,10 @@ class ApplicationError(models.Model):
     # (2026-11-18) -- a structured link back to the specific VideoFile this
     # alert is about, mirroring related_heartbeat_task_name above, so a
     # successful reprocess of that same video can auto-dismiss the matching
-    # row instead of leaving it to rot once it's no longer applicable. NULL
-    # for every other kind of ApplicationError.
+    # row instead of leaving it to rot once it's no longer applicable. Also
+    # set by video_geometry.alert_new_video_faces() (2026-12-23, new faces
+    # with no clear thumbnail), which the hourly sweep dismisses once those
+    # faces are dealt with. NULL for every other kind of ApplicationError.
     related_video_id = models.IntegerField(null=True, blank=True)
 
     class Meta:

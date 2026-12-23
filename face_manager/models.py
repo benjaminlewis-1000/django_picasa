@@ -234,6 +234,23 @@ class Face(models.Model):
     # across the whole library) -- this field is the only new state needed
     # to make on-demand re-extraction possible.
     video_thumbnail_frame_seconds = models.FloatField(blank=True, null=True)
+
+    class VideoGeometryStatus(models.TextChoices):
+        OK = 'ok'                  # thumbnail shows a clear face where the box is
+        FIXED = 'fixed'            # moved to a clearer frame of the same subject after the fact
+        UNRESOLVED = 'unresolved'  # no clear frame of the subject within the search window
+        FAILED = 'failed'          # the video couldn't be read/searched (or timed out)
+
+    # Whether this video face's thumbnail was checked for a clear face at
+    # its box (face_manager/video_geometry.py). NULL = not checked yet (or
+    # its box/thumbnail changed since; _set_face_box_and_thumbnail resets
+    # it), which is what the hourly sweep selects on -- so remediation no
+    # longer piggybacks on LVFace presence (audit item H6). Always NULL for
+    # image faces. Nullable with no default on purpose: a worker still on
+    # older code can't violate it.
+    video_geometry_status = models.CharField(
+        max_length=12, choices=VideoGeometryStatus.choices, null=True, blank=True,
+    )
     # ArrayField supported in PostGres
     dateTakenUTC = models.FloatField(default=0)
 

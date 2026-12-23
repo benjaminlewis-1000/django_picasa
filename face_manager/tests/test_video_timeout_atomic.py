@@ -51,6 +51,11 @@ class ProcessVideoAllOrNothingTests(TestCase):
         self.extractor._face_assigner = MagicMock()
         self.extractor._written_thumbnail_names = None
         self.extractor.blank_face_person = get_default_blank_person()
+        # The clear-thumbnail check (face_manager/video_geometry.py) sees a
+        # confident face centred in every thumbnail.
+        self.extractor.det10g_model = MagicMock()
+        self.extractor.det10g_model.detect.return_value = (
+            np.array([[70, 70, 130, 130, 0.9]], dtype=np.float32), None)
         frames = [np.full((480, 640, 3), 100, dtype=np.uint8)]
         self.candidates = [_candidate(i) for i in range(3)]
         patcher = patch.object(
@@ -59,6 +64,15 @@ class ProcessVideoAllOrNothingTests(TestCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_a_video_with_no_faces_reports_none_flagged(self):
+        # flagged_face_ids is reset before the early return, so the task
+        # can't re-raise the previous video's alert for this one.
+        from video_face_pipeline import VideoFaceExtractor
+        self.extractor.flagged_face_ids = [999]
+        with patch.object(VideoFaceExtractor, '_compute_candidate_groups', return_value=(30.0, [], [])):
+            self.assertEqual(self.extractor.process_video(self.video), [])
+        self.assertEqual(self.extractor.flagged_face_ids, [])
 
     def test_success_saves_every_face(self):
         faces = self.extractor.process_video(self.video)

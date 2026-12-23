@@ -23,6 +23,28 @@ only buried in a session's own narrative further down.** Full detail/context for
 the dated write-up elsewhere in this file (search for a distinctive word from the bullet).
 
 **Open questions / follow-ups:**
+- **Video face thumbnails are checked for a clear face (2026-12-23, audit H6) -- how it works and
+  what's open.** `Face.video_geometry_status` (NULL = not checked yet; ok / fixed / unresolved /
+  failed), logic in `face_manager/video_geometry.py`.
+  - **Check:** det_10g finds a face scoring 0.5 or more, centred, in the 200px thumbnail.
+  - **Fix:** search ±1.5 s for a frame where the *same subject* (box overlap) passes the check.
+  - **Extraction** picks a clear frame when a face is first saved.
+  - **The hourly re-encode sweep** checks every NULL-status video face before LVFace.
+    `_set_face_box_and_thumbnail` resets the status, so anything re-boxed gets re-checked.
+  - **Measured 2026-12-22:**
+    - About 10% of video faces fail the check, and they're weak frames, not misplaced boxes.
+    - With the same-subject rule, about a quarter of those have a clear frame nearby (fixed). The
+      rest are unresolved: back of a head or profile throughout. Unresolved is recorded and
+      keeps LVFace, but isn't alerted.
+  - **Only `failed`** (unreadable video, timeout, crash) raises an ApplicationError: one per video
+    from extraction, plus a rolling summary from the sweep.
+  - **Commands:** `remediate_video_face_geometry --list failed|unresolved` lists faces;
+    `--recheck-status failed` retries them.
+  - **Open:**
+    - Unresolved, unnamed faces (many are junk) could become a frontend review queue -- not built.
+    - Video faces duplicating each other in the same frame -- not fixed. Found 2026-12-22: 527
+      same-instant overlapping pairs in 365 videos, 6 of them with two different names on one
+      face. The exact-copy `dedupe_video_face_copies` misses these.
 - **TODO (2026-12-20): wire "confirm these deletions" into the frontend.** The removal-pass
   guard (`filepopulator/removal_guard.py`) holds off on deleting rows when a root is missing/
   empty, when more than half of a root vanishes, or when `REMOVAL_CONFIRM_COUNT` (500)+ files go

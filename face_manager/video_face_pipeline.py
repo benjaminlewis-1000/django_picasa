@@ -26,6 +26,7 @@ from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import transaction
 from face_manager.models import Person, Face
+from face_manager import video_geometry
 from face_manager.video_timeout import VideoProcessingTimeout
 from filepopulator.models import VideoFile
 from io import BytesIO
@@ -845,7 +846,7 @@ def _nearest_confident_detection(arr, det_model, min_score, old_cx, old_cy):
 def _locate_confident_face_near_timestamp_ffmpeg(path, target_seconds, avg_fps, width, height,
                                                    field_order, old_box, det_model, min_score,
                                                    window_seconds, color_transfer,
-                                                   sar_scale_width=None):
+                                                   sar_scale_width=None, accept=None):
     """HDR-source variant of locate_confident_face_near_timestamp()'s
     search -- same reasoning as _extract_frame_near_timestamp_ffmpeg
     (confirmed 2026-11-08, face 1146073: PyAV's own bundled libavfilter
@@ -892,7 +893,7 @@ def _locate_confident_face_near_timestamp_ffmpeg(path, target_seconds, avg_fps, 
     old_cx, old_cy = (l + r) / 2, (t + b) / 2
     for frame_time, arr in candidates:
         found = _nearest_confident_detection(arr, det_model, min_score, old_cx, old_cy)
-        if found is not None:
+        if found is not None and (accept is None or accept(arr, *found)):
             box, kps, score = found
             return arr, box, kps, score, frame_time
     return None
@@ -902,7 +903,7 @@ def locate_confident_face_near_timestamp(path, target_seconds, field_order, rota
                                           old_box, det_model, min_score,
                                           window_seconds=1.5, color_transfer=None,
                                           sar_scale_width=None, avg_fps=None,
-                                          width=None, height=None):
+                                          width=None, height=None, accept=None):
     """Remediation helper for a video face whose stored box/kps don't
     actually bound a real face at its own target_seconds (see
     audit_video_face_geometry.py / CLAUDE.md's 2026-10-29 write-up) --
@@ -925,6 +926,13 @@ def locate_confident_face_near_timestamp(path, target_seconds, field_order, rota
     best candidate found, or None if nothing confident turned up
     anywhere in the window.
 
+    accept, if given, is called as accept(frame, box, kps, score) on each
+    frame's nearest confident detection; a frame whose detection it
+    rejects is skipped and the search moves on to the next-closest frame.
+    video_geometry.find_clear_frame() uses it to require the same subject
+    (box overlap) and a thumbnail that passes the clear-face check --
+    without it, "nearest confident face" can be a different person.
+
     HDR-tagged sources (color_transfer=smpte2084/arib-std-b67) are
     dispatched to _locate_confident_face_near_timestamp_ffmpeg() instead
     -- found 2026-11-08 (face 1146073, reported as a washed-out video
@@ -941,7 +949,7 @@ def locate_confident_face_near_timestamp(path, target_seconds, field_order, rota
         return _locate_confident_face_near_timestamp_ffmpeg(
             path, target_seconds, avg_fps, width, height, field_order,
             old_box, det_model, min_score, window_seconds, color_transfer,
-            sar_scale_width,
+            sar_scale_width, accept=accept,
         )
 
     container = av.open(path)
@@ -1012,7 +1020,7 @@ def locate_confident_face_near_timestamp(path, target_seconds, field_order, rota
 
         for frame_time, arr in candidates:
             found = _nearest_confident_detection(arr, det_model, min_score, old_cx, old_cy)
-            if found is not None:
+            if found is not None and (accept is None or accept(arr, *found)):
                 box, kps, score = found
                 return arr, box, kps, score, frame_time
         return None
@@ -1039,8 +1047,14 @@ def _remove_file_quietly(path):
 # for callers saving with update_fields (face_manager/safe_save.py).
 BOX_AND_THUMBNAIL_FIELDS = [
     'box_left', 'box_top', 'box_right', 'box_bottom', 'kps', 'det_score', 'relative_size',
-    'video_thumbnail_frame_seconds', 'face_thumbnail',
+    'video_thumbnail_frame_seconds', 'face_thumbnail', 'video_geometry_status',
 ]
+
+# When choosing a new face's thumbnail, how many of its group's
+# representative frames to try (largest box first) before searching the
+# video around the best one instead -- bounds the cost for a group whose
+# subject never faces the camera.
+MAX_THUMBNAIL_REPS_TO_CHECK = 8
 
 
 class VideoFaceExtractor(object):
@@ -1361,7 +1375,7 @@ class VideoFaceExtractor(object):
             t['reps'] = reps
         return frame_pixels
 
-    def _classify_and_pick_thumbnail(self, face, pooled_reps, frame_pixels, fps):
+    def _classify_and_pick_thumbnail(self, face, pooled_reps, frame_pixels, fps, current_rep=None):
         """face is an already-saved Face row (source_video_file/box/kps/
         thumbnail all set from a provisional -- largest-box -- frame,
         face_encoding_512 set to the group centroid). Runs the real,
@@ -1383,16 +1397,18 @@ class VideoFaceExtractor(object):
             return
         lo, hi = fa.gallery_offsets[person_id]
 
-        best_rep, best_sim = None, -2.0
+        scored = []
         for rep in pooled_reps:
             emb = rep['emb_if']
             query_norm = np.linalg.norm(emb)
             similarity = (emb @ fa.all_embeddings[:, lo:hi]) / (fa.all_norms[lo:hi] * query_norm)
-            sim_99th = float(np.percentile(similarity, 99))
-            if sim_99th > best_sim:
-                best_sim, best_rep = sim_99th, rep
-
-        if best_rep is None:
+            scored.append((float(np.percentile(similarity, 99)), rep))
+        # Most like the matched person first, but only a frame whose
+        # thumbnail shows a clear face (audit item H6) -- otherwise the
+        # re-pick could swap a clear thumbnail for a weak one.
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        best_rep = next((rep for _, rep in scored if self._rep_is_clear(rep, frame_pixels)), None)
+        if best_rep is None or best_rep is current_rep:
             return
 
         frame = frame_pixels[best_rep['frame_idx']]
@@ -1405,6 +1421,7 @@ class VideoFaceExtractor(object):
                 face, frame, best_rep['box'], best_rep['kps'], best_rep['frame_idx'] / fps,
                 det_score=best_rep['det_score'], delete_replaced_thumbnail=False,
             )
+            face.video_geometry_status = video_geometry.OK
             # A real CHECK-constraint-violating save() must not poison
             # the OUTER transaction this runs inside (process_video()'s
             # per-video transaction, audit item S1) -- the savepoint
@@ -1445,6 +1462,8 @@ class VideoFaceExtractor(object):
                 f're-pick failed, keeping the provisional thumbnail instead: '
                 f'{concise_db_error(e)}',
             )
+            # The row kept its provisional thumbnail -- and its status.
+            face.refresh_from_db(fields=['video_geometry_status'])
 
     @staticmethod
     def _clamp_to_duration(video_obj, seconds, label):
@@ -1482,6 +1501,10 @@ class VideoFaceExtractor(object):
         then failed (audit item H2)."""
         l, t, r, b = box
         img_h, img_w, _ = frame.shape
+        # New geometry hasn't been checked: the hourly sweep re-checks any
+        # face left at NULL (face_manager/video_geometry.py). A caller that
+        # has already checked this frame sets the status after this call.
+        face.video_geometry_status = None
         face.box_left = max(1, int(l))
         face.box_top = max(1, int(t))
         face.box_right = min(img_w, max(face.box_left + 1, int(r)))
@@ -1717,8 +1740,14 @@ class VideoFaceExtractor(object):
                     or r >= img_w - margin or b >= img_h - margin
                 )
 
-            unclipped_reps = [r for r in pooled_reps if not _is_clipped(r)]
-            provisional = max(unclipped_reps or pooled_reps, key=_box_area)
+            # Thumbnail candidates in preference order: unclipped by box
+            # area, then clipped by box area. The first one whose thumbnail
+            # shows a clear face is used (see _choose_thumbnail()).
+            thumbnail_order = (
+                sorted([r for r in pooled_reps if not _is_clipped(r)], key=_box_area, reverse=True)
+                + sorted([r for r in pooled_reps if _is_clipped(r)], key=_box_area, reverse=True)
+            )
+            provisional = thumbnail_order[0]
 
             first_sample = min(tracks[m]['span'][0] for m in members)
             last_sample = max(tracks[m]['span'][1] for m in members)
@@ -1726,6 +1755,7 @@ class VideoFaceExtractor(object):
             candidates.append({
                 'centroid': centroid,
                 'provisional': provisional,
+                'thumbnail_order': thumbnail_order,
                 'pooled_reps': pooled_reps,
                 'first_sample': first_sample,
                 'last_sample': last_sample,
@@ -1740,6 +1770,12 @@ class VideoFaceExtractor(object):
         own docstring."""
         if progress_cb is None:
             progress_cb = lambda stage: None
+        # Faces this call couldn't search for a clear thumbnail (FAILED);
+        # the caller raises one alert for them once the video's faces have committed
+        # (video_geometry.alert_new_video_faces). Reset first, so a video
+        # with no faces doesn't report the previous video's.
+        self.flagged_face_ids = []
+        self._probe_cache = {}
         fps, frame_pixels, candidates = self._compute_candidate_groups(video_obj, progress_cb=progress_cb)
         if not candidates:
             return []
@@ -1758,11 +1794,61 @@ class VideoFaceExtractor(object):
             self.discard_unreferenced_thumbnails()
             raise
 
+    def _rep_is_clear(self, rep, frame_pixels):
+        """Whether this representative frame's thumbnail would show a clear
+        face (video_geometry's check), cached on the rep."""
+        if rep.get('clear') is None:
+            rep['clear'] = video_geometry.frame_thumbnail_is_clear(
+                frame_pixels[rep['frame_idx']], rep['box'], self.det10g_model)
+        return rep['clear']
+
+    def _choose_thumbnail(self, video_obj, cand, frame_pixels, fps):
+        """Picks the frame a new face is saved with, so it shows a clear
+        face from the start instead of being fixed later (audit item H6):
+        the first of the group's representative frames (largest box first)
+        whose thumbnail passes the check; otherwise a clear frame of the
+        same subject within +/-1.5 s of the best one, found in the video
+        itself; otherwise the best one as before, flagged UNRESOLVED (or
+        FAILED if the video couldn't be searched).
+
+        Returns a dict: frame, box, kps, det_score, seconds, status, and
+        rep (the representative used, or None for a searched frame)."""
+        order = cand.get('thumbnail_order') or [cand['provisional']]
+
+        def from_rep(rep, status):
+            return {'frame': frame_pixels[rep['frame_idx']], 'box': rep['box'], 'kps': rep['kps'],
+                    'det_score': rep['det_score'], 'seconds': rep['frame_idx'] / fps,
+                    'status': status, 'rep': rep}
+
+        for rep in order[:MAX_THUMBNAIL_REPS_TO_CHECK]:
+            if self._rep_is_clear(rep, frame_pixels):
+                return from_rep(rep, video_geometry.OK)
+
+        best = order[0]
+        try:
+            probe_cache = getattr(self, '_probe_cache', None)
+            if probe_cache is None:
+                probe_cache = self._probe_cache = {}
+            if video_obj.id not in probe_cache:
+                probe_cache[video_obj.id] = ffprobe_info(video_obj.filename)
+            found = video_geometry.find_clear_frame(
+                video_obj, best['frame_idx'] / fps, best['box'], self, probe_cache[video_obj.id])
+        except VideoProcessingTimeout:
+            raise
+        except Exception as e:
+            settings.LOGGER.warning(
+                f"video {video_obj.id}: couldn't search for a clearer thumbnail frame: {e}")
+            return from_rep(best, video_geometry.FAILED)
+        if found is None:
+            return from_rep(best, video_geometry.UNRESOLVED)
+        frame, box, kps, det_score, seconds = found
+        return {'frame': frame, 'box': box, 'kps': kps, 'det_score': det_score,
+                'seconds': seconds, 'status': video_geometry.OK, 'rep': None}
+
     def _save_candidate_groups(self, video_obj, candidates, frame_pixels, fps):
         created = []
         for cand in candidates:
-            provisional = cand['provisional']
-            provisional_frame = frame_pixels[provisional['frame_idx']]
+            choice = self._choose_thumbnail(video_obj, cand, frame_pixels, fps)
 
             face = Face()
             face.source_video_file = video_obj
@@ -1779,9 +1865,10 @@ class VideoFaceExtractor(object):
             )
             try:
                 self._set_face_box_and_thumbnail(
-                    face, provisional_frame, provisional['box'], provisional['kps'],
-                    provisional['frame_idx'] / fps, det_score=provisional['det_score'],
+                    face, choice['frame'], choice['box'], choice['kps'],
+                    choice['seconds'], det_score=choice['det_score'],
                 )
+                face.video_geometry_status = choice['status']
                 # Savepoint (see the sibling call in _classify_and_pick_
                 # thumbnail() for why) -- contains a failed save to just
                 # this one statement rather than depending on always
@@ -1804,7 +1891,10 @@ class VideoFaceExtractor(object):
                 )
                 continue
 
-            self._classify_and_pick_thumbnail(face, cand['pooled_reps'], frame_pixels, fps)
+            self._classify_and_pick_thumbnail(face, cand['pooled_reps'], frame_pixels, fps,
+                                              current_rep=choice['rep'])
+            if face.video_geometry_status == video_geometry.FAILED:
+                self.flagged_face_ids.append(face.id)
             created.append(face)
 
         return created

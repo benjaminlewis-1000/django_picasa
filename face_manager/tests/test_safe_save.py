@@ -246,7 +246,7 @@ class ReencodeMidRunEditTests(TestCase):
         vface = Face(
             declared_name=get_default_blank_person(), source_video_file=video,
             box_left=1, box_top=1, box_right=10, box_bottom=10, video_thumbnail_frame_seconds=12.3,
-            kps=[5.0] * 10,
+            kps=[5.0] * 10, video_geometry_status='ok',  # checked already: straight to the LVFace path
         )
         vface.face_thumbnail.save("thumb.jpg", ContentFile(_tiny_jpeg_bytes(size=(30, 30))), save=False)
         vface.save()
@@ -292,22 +292,21 @@ class RemediateVideoGeometryMidRunEditTests(TestCase):
         self.nathaniel = make_person("Nathaniel")
         self.frame = np.full((480, 640, 3), 90, dtype=np.uint8)
 
-    def _run_fix(self, mid_run_edit=None, real_thumbnail_writer=False):
+    @staticmethod
+    def _dets(rows):
+        return (np.array(rows, dtype=np.float32) if rows else np.zeros((0, 5), dtype=np.float32)), None
+
+    def _run(self, detections, locate=None, real_thumbnail_writer=True):
+        """Runs the command with the thumbnail check seeing `detections`
+        and the frame search answering via `locate` (geometry lives in
+        face_manager/video_geometry.py; patched where it imports from)."""
         from video_face_pipeline import VideoFaceExtractor
-
-        def locate(*args, **kwargs):
-            if mid_run_edit:
-                mid_run_edit()
-            return (self.frame, [100, 100, 180, 180], [140.0, 140.0] * 5, 0.9, 13.0)
-
-        with patch(f'{self.CMD}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD}.ffprobe_info', return_value=(640, 480, 30.0, 'progressive', 0, None, None)), \
-             patch(f'{self.CMD}.locate_confident_face_near_timestamp', side_effect=locate), \
-             patch(f'{self.CMD}.lvface') as mock_lvface:
+        with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor, \
+             patch('video_face_pipeline.ffprobe_info', return_value=(640, 480, 30.0, 'progressive', 0, None, None)), \
+             patch('video_face_pipeline.locate_confident_face_near_timestamp', side_effect=locate), \
+             patch('lvface.embed_from_image_array', return_value=np.full(512, 0.4, dtype=np.float32)):
             mock_ext = MockExtractor.return_value
-            mock_ext.det10g_model.detect.return_value = (np.zeros((0, 5), dtype=np.float32), None)  # triage fails
-            mock_ext._encode_insightface.return_value = np.full(512, 0.3, dtype=np.float32)
-            mock_lvface.embed_from_image_array.return_value = np.full(512, 0.4, dtype=np.float32)
+            mock_ext.det10g_model.detect.side_effect = detections
             if real_thumbnail_writer:
                 real = VideoFaceExtractor.__new__(VideoFaceExtractor)
                 mock_ext._set_face_box_and_thumbnail.side_effect = (
@@ -318,33 +317,49 @@ class RemediateVideoGeometryMidRunEditTests(TestCase):
                 call_command('remediate_video_face_geometry', stdout=out)
         return out.getvalue()
 
+    def _run_fix(self, mid_run_edit=None):
+        def locate(*args, **kwargs):
+            if mid_run_edit:
+                mid_run_edit()
+            return (self.frame, [100, 100, 180, 180], [140.0, 140.0] * 5, 0.9, 13.0)
+        return self._run(lambda img, **k: self._dets([]), locate)  # check fails -> search
+
     def test_a_tag_made_mid_run_survives_and_the_fix_still_lands(self):
         # The name isn't something a geometry fix depends on.
-        out = self._run_fix(lambda: _human_tags(self.face.id, self.nathaniel), real_thumbnail_writer=True)
+        out = self._run_fix(lambda: _human_tags(self.face.id, self.nathaniel))
         self.face.refresh_from_db()
         self.assertEqual(self.face.declared_name, self.nathaniel)
         self.assertTrue(self.face.validated)
         self.assertEqual(self.face.box_left, 100)
-        self.assertEqual(self.face.face_encoding_512, halfvec_round(0.3))
-        self.assertIn("1 fixed", out)
+        self.assertEqual(self.face.video_geometry_status, 'fixed')
+        self.assertEqual(self.face.face_encoding_lvface_b, halfvec_round(0.4))
+        self.assertIn("1 moved to a clear frame", out)
+
+    def test_a_fix_keeps_the_groups_averaged_embedding(self):
+        # It used to replace face_encoding_512 with one computed from the
+        # single new frame; the average over the group's frames is the
+        # better identity signal.
+        Face.objects.filter(pk=self.face.pk).update(face_encoding_512=[0.7] * 512)
+        self._run_fix()
+        self.face.refresh_from_db()
+        self.assertEqual(self.face.box_left, 100)
+        self.assertEqual(self.face.face_encoding_512, halfvec_round(0.7))
 
     def test_fixed_face_gets_a_new_thumbnail_and_the_old_file_is_removed(self):
-        self._run_fix(real_thumbnail_writer=True)
+        self._run_fix()
         self.face.refresh_from_db()
         self.assertNotEqual(self.face.face_thumbnail.path, self.old_thumb_path)
         self.assertTrue(os.path.exists(self.face.face_thumbnail.path))
         self.assertFalse(os.path.exists(self.old_thumb_path))
 
     def test_geometry_changed_mid_run_is_skipped_and_its_thumbnail_kept(self):
-        out = self._run_fix(
-            lambda: Face.objects.filter(pk=self.face.pk).update(box_left=11, box_right=51),
-            real_thumbnail_writer=True,
-        )
+        out = self._run_fix(lambda: Face.objects.filter(pk=self.face.pk).update(box_left=11, box_right=51))
         self.face.refresh_from_db()
         self.assertEqual(self.face.box_left, 11)  # the other job's box, not this one's
         self.assertEqual(self.face.face_thumbnail.path, self.old_thumb_path)
         self.assertTrue(os.path.exists(self.old_thumb_path))
-        self.assertIsNone(self.face.face_encoding_512)
+        self.assertIsNone(self.face.face_encoding_lvface_b)
+        self.assertIsNone(self.face.video_geometry_status)
         self.assertIn("1 skipped because the face changed", out)
 
     def test_a_face_deleted_mid_run_is_not_brought_back(self):
@@ -352,27 +367,26 @@ class RemediateVideoGeometryMidRunEditTests(TestCase):
         self._run_fix(lambda: Face.objects.filter(pk=face_id).delete())
         self.assertFalse(Face.objects.filter(pk=face_id).exists())
 
-    def test_already_ok_path_keeps_a_mid_run_tag(self):
-        def extract(*args, **kwargs):
+    def test_ok_path_keeps_a_mid_run_tag(self):
+        def check(img, **kwargs):
             _human_tags(self.face.id, self.nathaniel)
-            return self.frame
+            return self._dets([[70, 70, 130, 130, 0.9]])  # clear, centred
 
-        with patch(f'{self.CMD}.VideoFaceExtractor') as MockExtractor, \
-             patch(f'{self.CMD}.ffprobe_info', return_value=(640, 480, 30.0, 'progressive', 0, None, None)), \
-             patch(f'{self.CMD}.extract_frame_near_timestamp', side_effect=extract), \
-             patch(f'{self.CMD}.lvface') as mock_lvface:
-            mock_ext = MockExtractor.return_value
-            mock_ext.det10g_model.detect.return_value = (
-                np.array([[70, 70, 130, 130, 0.9]], dtype=np.float32), None,  # triage passes
-            )
-            mock_ext._redetect_in_crop.return_value = ([12, 12, 48, 48], [[1, 1]] * 5, 0.88)
-            mock_lvface.embed_from_image_array.return_value = np.full(512, 0.6, dtype=np.float32)
-            call_command('remediate_video_face_geometry', stdout=io.StringIO())
-
+        self._run(check)
         self.face.refresh_from_db()
         self.assertEqual(self.face.declared_name, self.nathaniel)
         self.assertTrue(self.face.validated)
-        self.assertEqual(self.face.face_encoding_lvface_b, halfvec_round(0.6))
+        self.assertEqual(self.face.video_geometry_status, 'ok')
+
+    def test_ok_status_not_written_if_the_box_changed_mid_check(self):
+        def check(img, **kwargs):
+            Face.objects.filter(pk=self.face.pk).update(box_left=11, box_right=51)
+            return self._dets([[70, 70, 130, 130, 0.9]])
+
+        out = self._run(check)
+        self.face.refresh_from_db()
+        self.assertIsNone(self.face.video_geometry_status)  # a later run checks the new box
+        self.assertIn("1 skipped because the face changed", out)
 
 
 @override_settings(MEDIA_ROOT=MEDIA)
