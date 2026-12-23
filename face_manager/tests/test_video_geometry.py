@@ -96,6 +96,13 @@ class ClearFaceCheckTests(unittest.TestCase):
         self.assertFalse(video_geometry.thumbnail_has_clear_face(self.thumb, _detector([])))
         self.assertFalse(video_geometry.thumbnail_has_clear_face(None, _detector([CENTRED])))
 
+    def test_the_check_detector_runs_at_both_input_sizes(self):
+        # At 640 alone det_10g misses many faces that fill a 200px
+        # thumbnail (2026-12-23: 22 of 42 "unresolved" were clear faces).
+        with patch('insightface.app.FaceAnalysis') as FA:
+            video_geometry.load_check_detector()
+        FA.return_value.prepare.assert_called_once_with(ctx_id=-1)
+
     def test_any_one_clear_face_is_enough(self):
         rows = [[0, 80, 40, 120, 0.95], [70, 70, 130, 130, 0.6]]
         self.assertTrue(video_geometry.thumbnail_has_clear_face(self.thumb, _detector(rows)))
@@ -185,7 +192,7 @@ class CheckAndFixTests(TestCase):
         self.assertIn('video_geometry_status', BOX_AND_THUMBNAIL_FIELDS)
 
     def test_ok_writes_only_the_status(self):
-        self.models.det10g_model = _detector([CENTRED])
+        self.models.check_det_model = _detector([CENTRED])
         Face.objects.filter(pk=self.face.pk).update(validated=True)  # someone else's edit, unseen
         outcome, _ = video_geometry.check_and_fix_video_face(self.face, self.models, {})
         self.assertEqual(outcome, video_geometry.OK)
@@ -194,7 +201,7 @@ class CheckAndFixTests(TestCase):
         self.assertTrue(row.validated)
 
     def test_fix_uses_the_found_frame(self):
-        self.models.det10g_model = _detector([])
+        self.models.check_det_model = _detector([])
         found = (np.zeros((480, 640, 3), dtype=np.uint8), [12, 12, 48, 48], [30.0, 30.0] * 5, 0.8, 13.0)
         with patch.object(video_geometry, 'find_clear_frame', return_value=found), \
              patch.object(video_geometry, '_probe', return_value=None), \
@@ -208,7 +215,7 @@ class CheckAndFixTests(TestCase):
         self.assertIsNotNone(row.face_encoding_lvface_b)
 
     def test_unresolved_and_failed_write_only_the_status(self):
-        self.models.det10g_model = _detector([])
+        self.models.check_det_model = _detector([])
         with patch.object(video_geometry, 'find_clear_frame', return_value=None), \
              patch.object(video_geometry, '_probe', return_value=None):
             self.assertEqual(video_geometry.check_and_fix_video_face(self.face, self.models, {})[0], 'unresolved')
@@ -222,8 +229,8 @@ class CheckAndFixTests(TestCase):
         def detect(img, **kwargs):
             Face.objects.filter(pk=self.face.pk).update(box_left=11, box_right=51)
             return _dets([CENTRED])
-        self.models.det10g_model = MagicMock()
-        self.models.det10g_model.detect.side_effect = detect
+        self.models.check_det_model = MagicMock()
+        self.models.check_det_model.detect.side_effect = detect
         outcome, _ = video_geometry.check_and_fix_video_face(self.face, self.models, {})
         self.assertEqual(outcome, video_geometry.SKIPPED_CHANGED)
         self.assertIsNone(Face.objects.get(pk=self.face.pk).video_geometry_status)
@@ -236,7 +243,7 @@ class ChooseThumbnailTests(unittest.TestCase):
     def setUp(self):
         from video_face_pipeline import VideoFaceExtractor
         self.ext = VideoFaceExtractor.__new__(VideoFaceExtractor)
-        self.ext.det10g_model = MagicMock()
+        self.ext.check_det_model = MagicMock()
         self.ext._probe_cache = {}
         # Frame index i is filled with value i; the check passes for the
         # frames listed in self.clear.
@@ -261,6 +268,7 @@ class ChooseThumbnailTests(unittest.TestCase):
         with patch.object(video_geometry, 'find_clear_frame') as search:
             choice = self.ext._choose_thumbnail(self.video, cand, self.frames, fps=10.0)
         search.assert_not_called()
+        self.assertIs(self.check.call_args.args[2], self.ext.check_det_model)  # not the 640-only det10g_model
         self.assertIs(choice['rep'], cand['thumbnail_order'][1])
         self.assertEqual((choice['status'], choice['seconds']), ('ok', 0.1))
 
@@ -308,7 +316,7 @@ class RepickOnlyClearFramesTests(TestCase):
         self.person = make_person('Repick Target')
         self.face = _video_face(self.video, video_geometry_status='ok')
         self.ext = VideoFaceExtractor.__new__(VideoFaceExtractor)
-        self.ext.det10g_model = MagicMock()
+        self.ext.check_det_model = MagicMock()
         self.ext._written_thumbnail_names = None
         fa = MagicMock()
         fa.gallery_offsets = {self.person.id: (0, 1)}
@@ -354,7 +362,7 @@ class SweepTests(TestCase):
         self.extractor.LVFACE_REENCODE_MAX_RUNTIME_SECONDS = 3000
         self.extractor.app = MagicMock()
         self.extractor._video_geometry_models = MagicMock()
-        self.extractor._video_geometry_models.det10g_model = _detector([CENTRED])
+        self.extractor._video_geometry_models.check_det_model = _detector([CENTRED])
 
     def _sweep(self):
         with patch('video_face_pipeline.ffprobe_info', return_value=(640, 480, 30.0, None, 0, None, None)), \
@@ -388,7 +396,7 @@ class SweepTests(TestCase):
     def test_unresolved_face_is_recorded_not_alerted_and_still_gets_lvface(self):
         # No clear frame nearby is a property of the footage (back of a
         # head), not a failure; its box is still the best there is.
-        self.extractor._video_geometry_models.det10g_model = _detector([])
+        self.extractor._video_geometry_models.check_det_model = _detector([])
         face = _video_face(self.video)
         with patch.object(video_geometry, 'find_clear_frame', return_value=None):
             self._sweep()
@@ -398,7 +406,7 @@ class SweepTests(TestCase):
         self.assertFalse(ApplicationError.objects.filter(source__startswith='face_manager.video_geometry').exists())
 
     def test_failed_face_raises_the_summary_alert_once(self):
-        self.extractor._video_geometry_models.det10g_model = _detector([])
+        self.extractor._video_geometry_models.check_det_model = _detector([])
         face = _video_face(self.video)
         with patch.object(video_geometry, 'find_clear_frame', side_effect=OSError('unreadable')):
             self._sweep()

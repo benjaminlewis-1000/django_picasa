@@ -1794,12 +1794,24 @@ class VideoFaceExtractor(object):
             self.discard_unreferenced_thumbnails()
             raise
 
+    @property
+    def check_det_model(self):
+        """The detector for video_geometry's thumbnail check (two input
+        sizes, unlike det10g_model), loaded on first use."""
+        if getattr(self, '_check_det_model', None) is None:
+            self._check_det_model = video_geometry.load_check_detector()
+        return self._check_det_model
+
+    @check_det_model.setter
+    def check_det_model(self, value):
+        self._check_det_model = value
+
     def _rep_is_clear(self, rep, frame_pixels):
         """Whether this representative frame's thumbnail would show a clear
         face (video_geometry's check), cached on the rep."""
         if rep.get('clear') is None:
             rep['clear'] = video_geometry.frame_thumbnail_is_clear(
-                frame_pixels[rep['frame_idx']], rep['box'], self.det10g_model)
+                frame_pixels[rep['frame_idx']], rep['box'], self.check_det_model)
         return rep['clear']
 
     def _choose_thumbnail(self, video_obj, cand, frame_pixels, fps):

@@ -540,8 +540,8 @@ class ClassifyAndPickThumbnailFailureTests(TestCase):
         self.extractor._face_assigner = fa  # face_assigner itself is a read-only lazy-build property
         # The clear-thumbnail check (face_manager/video_geometry.py) sees a
         # confident face centred in every thumbnail.
-        self.extractor.det10g_model = MagicMock()
-        self.extractor.det10g_model.detect.return_value = (
+        self.extractor.check_det_model = MagicMock()
+        self.extractor.check_det_model.detect.return_value = (
             np.array([[70, 70, 130, 130, 0.9]], dtype=np.float32), None)
 
     def test_a_failed_repick_is_logged_and_does_not_raise(self):
@@ -977,9 +977,9 @@ class RemediateVideoFaceGeometryTests(TestCase):
                    return_value=np.full(512, lvface_value, dtype=np.float32)) as mock_lvface:
             ext = MockExtractor.return_value
             if check_side_effect is not None:
-                ext.det10g_model.detect.side_effect = check_side_effect
+                ext.check_det_model.detect.side_effect = check_side_effect
             else:
-                ext.det10g_model.detect.return_value = self._dets(list(check))
+                ext.check_det_model.detect.return_value = self._dets(list(check))
             real = VideoFaceExtractor.__new__(VideoFaceExtractor)
             ext._set_face_box_and_thumbnail.side_effect = (
                 lambda *a, **k: VideoFaceExtractor._set_face_box_and_thumbnail(real, *a, **k))

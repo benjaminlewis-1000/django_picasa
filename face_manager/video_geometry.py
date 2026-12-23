@@ -40,9 +40,9 @@ from face_manager.models import Face
 from face_manager.safe_save import face_snapshot, save_face_if_unchanged
 
 # The clear-face check (same rule audit_video_face_geometry and the old
-# remediate triage used): det_10g on the 200x200 thumbnail finds a face
-# scoring at least CHECK_MIN_SCORE whose centre is in the middle
-# CHECK_CENTER_FRACTION of the thumbnail.
+# remediate triage used): det_10g, at two input sizes (see
+# load_check_detector), finds a face in the 200x200 thumbnail scoring at
+# least CHECK_MIN_SCORE whose centre is in the middle CHECK_CENTER_FRACTION.
 CHECK_MIN_SCORE = 0.5
 CHECK_CENTER_FRACTION = 0.7
 # A found frame's box must overlap the old box at least this much to count
@@ -101,11 +101,11 @@ def face_timeout(seconds):
         signal.signal(signal.SIGALRM, previous)
 
 
-def thumbnail_has_clear_face(thumb_bgr, det10g):
+def thumbnail_has_clear_face(thumb_bgr, check_det):
     if thumb_bgr is None:
         return False
     h, w = thumb_bgr.shape[:2]
-    bboxes, _ = det10g.detect(thumb_bgr, max_num=0, metric='default')
+    bboxes, _ = check_det.detect(thumb_bgr, max_num=0, metric='default')
     lo, hi = (1 - CHECK_CENTER_FRACTION) / 2, (1 + CHECK_CENTER_FRACTION) / 2
     for l, t, r, b, score in np.asarray(bboxes)[:, :5]:
         if score >= CHECK_MIN_SCORE and lo * w <= (l + r) / 2 <= hi * w and lo * h <= (t + b) / 2 <= hi * h:
@@ -120,10 +120,10 @@ def as_saved(thumb_bgr):
     return cv2.imdecode(buf, cv2.IMREAD_COLOR) if ok else None
 
 
-def frame_thumbnail_is_clear(frame, box, det10g):
+def frame_thumbnail_is_clear(frame, box, check_det):
     """Would the thumbnail cut from `frame` around `box` pass the check?"""
     from video_face_pipeline import VideoFaceExtractor
-    return thumbnail_has_clear_face(as_saved(VideoFaceExtractor._square_thumbnail(frame, box)), det10g)
+    return thumbnail_has_clear_face(as_saved(VideoFaceExtractor._square_thumbnail(frame, box)), check_det)
 
 
 def box_iou(a, b):
@@ -134,17 +134,17 @@ def box_iou(a, b):
     return inter / union if union > 0 else 0.0
 
 
-def same_subject_and_clear(old_box, det10g):
+def same_subject_and_clear(old_box, check_det):
     """The `accept` test for locate_confident_face_near_timestamp()."""
     def accept(frame, box, kps, score):
-        return box_iou(box, old_box) >= SAME_SUBJECT_MIN_IOU and frame_thumbnail_is_clear(frame, box, det10g)
+        return box_iou(box, old_box) >= SAME_SUBJECT_MIN_IOU and frame_thumbnail_is_clear(frame, box, check_det)
     return accept
 
 
 def find_clear_frame(video, target_seconds, old_box, models, probe):
     """Searches +/-SEARCH_WINDOW_SECONDS around target_seconds (closest
     first) for a frame where the same subject is clear. `models` needs
-    det_model (search) and det10g_model (check); `probe` is
+    det_model (search) and check_det_model (check); `probe` is
     ffprobe_info()'s tuple for the video. Returns (frame, box, kps,
     det_score, frame_seconds) or None. Raises on a read/decode failure."""
     from video_face_pipeline import locate_confident_face_near_timestamp
@@ -155,23 +155,33 @@ def find_clear_frame(video, target_seconds, old_box, models, probe):
         models.det_model, SEARCH_MIN_SCORE, window_seconds=SEARCH_WINDOW_SECONDS,
         color_transfer=color_transfer, sar_scale_width=sar_scale_width,
         avg_fps=avg_fps, width=width, height=height,
-        accept=same_subject_and_clear(old_box, models.det10g_model),
+        accept=same_subject_and_clear(old_box, models.check_det_model),
     )
 
 
-def load_geometry_models():
-    """Just the two detectors the check/fix need (the sweep doesn't load a
-    whole VideoFaceExtractor, which also loads recognition and facenet).
-    Built on the extractor class so _set_face_box_and_thumbnail() works."""
-    import video_face_pipeline as vfp
+def load_check_detector():
+    """det_10g run at two input sizes (128 and 640: FaceAnalysis.prepare()'s
+    default in this codebase), for the thumbnail check. The face fills most
+    of a 200px thumbnail, and at 640 alone det_10g misses many of those:
+    measured 2026-12-23, 22 of 42 faces the 640-only check called unresolved
+    pass at both sizes. (VideoFaceExtractor.det10g_model stays 640-only: it
+    redetects in crops of full frames, where faces are small.)"""
     from insightface.app import FaceAnalysis
+    app = FaceAnalysis(name='buffalo_l', providers=['CPUExecutionProvider'], allowed_modules=['detection'])
+    app.prepare(ctx_id=-1)
+    return app.models['detection']
+
+
+def load_geometry_models():
+    """Just the detectors the check/fix need (the sweep doesn't load a whole
+    VideoFaceExtractor, which also loads recognition and facenet). Built on
+    the extractor class so _set_face_box_and_thumbnail() works."""
+    import video_face_pipeline as vfp
     holder = object.__new__(vfp.VideoFaceExtractor)
     holder._written_thumbnail_names = None
     holder.det_model = vfp.VideoFaceExtractor._load_det500m_with_fallback()
     holder.det_model.prepare(ctx_id=-1, det_size=(640, 640))
-    app = FaceAnalysis(name='buffalo_l', providers=['CPUExecutionProvider'], allowed_modules=['detection'])
-    app.prepare(ctx_id=-1, det_size=(640, 640))
-    holder.det10g_model = app.models['detection']
+    holder.check_det_model = load_check_detector()
     return holder
 
 
@@ -215,7 +225,7 @@ def check_and_fix_video_face(face, models, ffprobe_cache, lvface_sizes=('B',), d
 
     snapshot = face_snapshot(face, GEOMETRY_SNAPSHOT_FIELDS)
     thumb = decode_face_thumbnail(face) if face.face_thumbnail else None
-    if thumb is not None and thumbnail_has_clear_face(thumb, models.det10g_model):
+    if thumb is not None and thumbnail_has_clear_face(thumb, models.check_det_model):
         if dry_run or _set_status_if_unchanged(face, OK, snapshot):
             return OK, None
         return SKIPPED_CHANGED, None

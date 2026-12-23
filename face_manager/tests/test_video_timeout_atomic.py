@@ -53,8 +53,8 @@ class ProcessVideoAllOrNothingTests(TestCase):
         self.extractor.blank_face_person = get_default_blank_person()
         # The clear-thumbnail check (face_manager/video_geometry.py) sees a
         # confident face centred in every thumbnail.
-        self.extractor.det10g_model = MagicMock()
-        self.extractor.det10g_model.detect.return_value = (
+        self.extractor.check_det_model = MagicMock()
+        self.extractor.check_det_model.detect.return_value = (
             np.array([[70, 70, 130, 130, 0.9]], dtype=np.float32), None)
         frames = [np.full((480, 640, 3), 100, dtype=np.uint8)]
         self.candidates = [_candidate(i) for i in range(3)]

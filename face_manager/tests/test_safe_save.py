@@ -306,7 +306,7 @@ class RemediateVideoGeometryMidRunEditTests(TestCase):
              patch('video_face_pipeline.locate_confident_face_near_timestamp', side_effect=locate), \
              patch('lvface.embed_from_image_array', return_value=np.full(512, 0.4, dtype=np.float32)):
             mock_ext = MockExtractor.return_value
-            mock_ext.det10g_model.detect.side_effect = detections
+            mock_ext.check_det_model.detect.side_effect = detections
             if real_thumbnail_writer:
                 real = VideoFaceExtractor.__new__(VideoFaceExtractor)
                 mock_ext._set_face_box_and_thumbnail.side_effect = (
