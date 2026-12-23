@@ -299,12 +299,21 @@ class DedupeVideoFaceCopiesTests(TestCase):
         self.assertTrue(Face.objects.filter(pk=ignored.pk).exists())
         self.assertFalse(Face.objects.filter(pk=unreviewed.pk).exists())
 
-    def test_a_real_tag_beats_an_ignore_decision_even_if_only_the_ignore_is_validated(self):
+    def test_a_name_and_an_ignore_on_copies_is_left_for_a_human(self):
+        # Conflicting decisions; the user decides (2026-12-23).
         ignored = self._without_embedding(self._copy(declared_name=self._ignore(), validated=True))
         tagged = self._copy(declared_name=self.nathaniel)
-        self._run('--yes')
+        out = self._run('--yes')
+        self.assertIn('named Nathaniel on one copy and ignored on another', out)
         self.assertTrue(Face.objects.filter(pk=tagged.pk).exists())
-        self.assertFalse(Face.objects.filter(pk=ignored.pk).exists())
+        self.assertTrue(Face.objects.filter(pk=ignored.pk).exists())
+
+    def test_once_the_copies_agree_they_merge(self):
+        ignored = self._without_embedding(self._copy(declared_name=self._ignore()))
+        tagged = self._copy(declared_name=self.nathaniel)
+        Face.objects.filter(pk=ignored.pk).update(declared_name=self.nathaniel)  # someone decided
+        self._run('--yes')
+        self.assertEqual(Face.objects.filter(source_video_file=self.video).count(), 1)
 
     def test_ignored_copies_without_embeddings_still_collapse(self):
         a = self._without_embedding(self._copy(declared_name=self._ignore()))

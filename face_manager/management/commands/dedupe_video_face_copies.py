@@ -20,9 +20,12 @@ appearance span to cover all the copies, folds the others' rejected
 suggestions into it, and deletes the rest with Face.delete() so their
 thumbnail files go too.
 
-A set is left alone, and reported, if its copies are tagged to different
-real people, or if two copies both have an embedding and they look like
-different people (cosine below MIN_IDENTITY_COSINE): those need a human.
+A set is left alone, and reported, if its copies carry conflicting
+decisions -- tagged to different real people, or named on one copy and
+confirmed ignore on another -- or if two copies both have an embedding
+and they look like different people (cosine below MIN_IDENTITY_COSINE):
+those are for a human to decide (user, 2026-12-23). Once someone makes
+the copies agree, the next run merges them.
 (Confirming a face to .ignore clears its embedding by design, so a
 missing embedding isn't evidence either way; the shared frame and box
 are.)
@@ -52,8 +55,9 @@ MIN_IDENTITY_COSINE = 0.6
 
 
 def _survivor_key(info):
-    """Lower sorts first (wins). Never discards a human decision: a real
-    name beats a confirmed ignore, which beats an unreviewed copy."""
+    """Lower sorts first (wins). Never discards a human decision: a named
+    copy, then a confirmed-ignore one, beats an unreviewed copy. (A set
+    with both a name and an ignore is left alone, see find_copy_groups.)"""
     name = info['person_name']
     return (
         0 if _has_real_label(name) else (1 if name in HUMAN_IGNORE_NAMES else 2),
@@ -128,6 +132,9 @@ def find_copy_groups():
         real_labels = {i['person_name'] for i in infos if _has_real_label(i['person_name'])}
         if len(real_labels) > 1:
             yield survivor, losers, f"tagged to different people ({', '.join(sorted(real_labels))})"
+            continue
+        if real_labels and any(i['person_name'] in HUMAN_IGNORE_NAMES for i in infos):
+            yield survivor, losers, f"named {next(iter(real_labels))} on one copy and ignored on another"
             continue
         with_embedding = [f for f in faces if f.face_encoding_512 is not None]
         sims = [_cosine(a.face_encoding_512, b.face_encoding_512)
