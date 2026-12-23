@@ -26,6 +26,14 @@ def find_stale_models():
     migration" state, not the "stale in-memory process" problem this is
     for, and isn't checked here).
 
+    Only columns that would break the stale process's writes count: NOT
+    NULL with no database default (an INSERT that omits them fails, the
+    2026-11-09 incident). A nullable or defaulted column it doesn't know
+    about is harmless to it -- and is also exactly what a column about to
+    be dropped looks like while the processes are already on the code
+    without it (2026-12-23, the *_f32_legacy drop), when flagging it would
+    shut the worker down in a loop.
+
     Cheap: one introspection query per table (no row scanning), safe to
     run frequently.
     """
@@ -38,6 +46,7 @@ def find_stale_models():
             try:
                 db_columns = {
                     col.name for col in connection.introspection.get_table_description(cursor, table_name)
+                    if not col.null_ok and col.default is None
                 }
             except Exception:
                 # Table doesn't exist (yet), or introspection failed for

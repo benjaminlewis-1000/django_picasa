@@ -617,9 +617,14 @@ class FindStaleModelsTests(TestCase):
     def test_detects_a_real_extra_column(self):
         from common.schema_health import find_stale_models
 
+        # NOT NULL with no default: what makes a stale process's INSERTs
+        # fail (added with a default so existing rows fill, then dropped).
         with connection.cursor() as cursor:
             cursor.execute(
-                'ALTER TABLE common_applicationerror ADD COLUMN test_stale_field text'
+                "ALTER TABLE common_applicationerror ADD COLUMN test_stale_field text NOT NULL DEFAULT 'x'"
+            )
+            cursor.execute(
+                'ALTER TABLE common_applicationerror ALTER COLUMN test_stale_field DROP DEFAULT'
             )
         try:
             stale = find_stale_models()
@@ -630,6 +635,24 @@ class FindStaleModelsTests(TestCase):
                 cursor.execute(
                     'ALTER TABLE common_applicationerror DROP COLUMN test_stale_field'
                 )
+
+    def test_nullable_or_defaulted_extra_columns_are_not_stale(self):
+        # Harmless to a process that doesn't know about them -- and what a
+        # column looks like between deploying code without it and the
+        # migration that drops it.
+        from common.schema_health import find_stale_models
+
+        with connection.cursor() as cursor:
+            cursor.execute('ALTER TABLE common_applicationerror ADD COLUMN test_nullable text')
+            cursor.execute(
+                "ALTER TABLE common_applicationerror ADD COLUMN test_defaulted text NOT NULL DEFAULT 'x'"
+            )
+        try:
+            self.assertEqual(find_stale_models(), {})
+        finally:
+            with connection.cursor() as cursor:
+                cursor.execute('ALTER TABLE common_applicationerror DROP COLUMN test_nullable')
+                cursor.execute('ALTER TABLE common_applicationerror DROP COLUMN test_defaulted')
 
     def test_a_missing_table_is_skipped_not_an_error(self):
         # A model whose migrations haven't been applied yet in some

@@ -13,10 +13,10 @@
 # such as a video's face extraction; just run migrate again.
 #
 # Deploy order: processes must already be on code without these fields
-# before this runs (they'd otherwise select dropped columns), and the
-# Celery worker's schema check (common.tasks.check_schema_freshness)
-# shuts a worker down while the table has columns its code doesn't know
-# about -- so migrate right after the worker restarts onto this code.
+# before this runs (they'd otherwise select dropped columns). The Celery
+# worker's schema check (common.schema_health) ignores nullable columns
+# the code doesn't know about, so the worker is fine on the new code
+# while these still exist.
 
 from django.db import migrations
 
