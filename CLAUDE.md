@@ -93,7 +93,10 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
   guard (`filepopulator/removal_guard.py`) holds off on deleting rows when a root is missing/
   empty, when more than half of a root vanishes, or when `REMOVAL_CONFIRM_COUNT` (500)+ files go
   missing in one pass, and raises a `filepopulator.removal_guard.mass_missing` /
-  `.root_unavailable` `ApplicationError` naming the folders involved. Today the only way to
+  `.root_unavailable` `ApplicationError` naming the folders involved. Since 2026-12-24 a
+  mass_missing alert waits for two passes in a row (a folder moved while a scan ran looked like
+  815 photos vanishing for one pass; the next scan matched them as moves), and is dismissed
+  automatically once a later pass no longer sees it. Today the only way to
   confirm is `docker exec picasa_api python manage.py confirm_removed_files --root '<folder>'`
   (report only; add `--yes` to delete -- paths are container paths: `/photos`,
   `/lewis_parents`, `/videos/...`). Wanted: a frontend action on that alert that shows the

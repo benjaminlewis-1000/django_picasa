@@ -160,10 +160,10 @@ class RemovalPassGuardTests(_RootFixture, TestCase):
         for p in paths[:6]:
             os.remove(p)
 
-        summary = delete_removed_photos(roots=[root])
-
-        self.assertEqual(ImageFile.objects.filter(missing_since__isnull=False).count(), 0)
-        self.assertIn(root, summary['skipped_roots'])
+        for _ in range(2):  # alerts once two passes in a row see it
+            summary = delete_removed_photos(roots=[root])
+            self.assertEqual(ImageFile.objects.filter(missing_since__isnull=False).count(), 0)
+            self.assertIn(root, summary['skipped_roots'])
         error = ApplicationError.objects.get()
         self.assertEqual(error.source, 'filepopulator.removal_guard.mass_missing')
         self.assertIn('confirm_removed_files', error.message)
@@ -246,6 +246,80 @@ class RemovalPassGuardTests(_RootFixture, TestCase):
         self.assertEqual(summary['skipped_roots'], {})
         self.assertEqual(ImageFile.objects.count(), 10)
         self.assertEqual(ImageFile.objects.filter(missing_since__isnull=False).count(), 0)
+
+    @override_settings(REMOVAL_CONFIRM_COUNT=3, REMOVAL_BLOCK_MIN_COUNT=50)
+    def test_move_straddling_a_scan_never_alerts(self):
+        # 2026-12-24: a folder moved while a scan ran -- its walk had passed
+        # the new folder, then the files left the old one -- so one pass
+        # saw 815 photos gone. The next scan matched them as moves.
+        root, sub, keep, gone = self._big_batch_in_subfolder()
+        summary = delete_removed_photos(roots=[root])
+        self.assertIn(root, summary['skipped_roots'])           # still blocked...
+        self.assertEqual(ApplicationError.objects.count(), 0)   # ...but no alert yet
+        self.assertEqual(ImageFile.objects.filter(missing_since__isnull=False).count(), 0)
+
+        # The next scan re-points the moved rows (here: the files are back).
+        for p in gone:
+            open(p, 'w').close()
+        summary = delete_removed_photos(roots=[root])
+        self.assertEqual(summary['skipped_roots'], {})
+        self.assertEqual(ApplicationError.objects.count(), 0)
+
+        # A later, unrelated disappearance starts from scratch: one pass, no alert.
+        for p in gone:
+            os.remove(p)
+        delete_removed_photos(roots=[root])
+        self.assertEqual(ApplicationError.objects.count(), 0)
+
+    @override_settings(REMOVAL_CONFIRM_COUNT=3, REMOVAL_BLOCK_MIN_COUNT=50)
+    def test_alert_is_dismissed_once_the_files_are_back(self):
+        root, sub, keep, gone = self._big_batch_in_subfolder()
+        delete_removed_photos(roots=[root])
+        delete_removed_photos(roots=[root])
+        self.assertEqual(ApplicationError.objects.filter(dismissed=False).count(), 1)
+
+        for p in gone:
+            open(p, 'w').close()
+        delete_removed_photos(roots=[root])
+        error = ApplicationError.objects.get()
+        self.assertTrue(error.dismissed)
+        self.assertIsNotNone(error.dismissed_at)
+
+    @override_settings(REMOVAL_CONFIRM_COUNT=3, REMOVAL_BLOCK_MIN_COUNT=50)
+    def test_alert_is_dismissed_once_confirmed(self):
+        root, sub, keep, gone = self._big_batch_in_subfolder()
+        delete_removed_photos(roots=[root])
+        delete_removed_photos(roots=[root])
+        call_command('confirm_removed_files', '--root', sub, '--yes', stdout=StringIO())
+        delete_removed_photos(roots=[root])
+        self.assertTrue(ApplicationError.objects.get().dismissed)
+
+    @override_settings(REMOVAL_CONFIRM_COUNT=3, REMOVAL_BLOCK_MIN_COUNT=50)
+    def test_photo_and_video_alerts_for_one_root_are_separate(self):
+        root = self.make_root()
+        for name in ('gone', 'kept'):
+            os.makedirs(os.path.join(root, name))
+        photos = self.make_rows(os.path.join(root, 'gone'), 4)
+        videos = self.make_rows(os.path.join(root, 'gone'), 4, model=VideoFile)
+        self.make_rows(os.path.join(root, 'kept'), 6)
+        for p in photos + videos:
+            os.remove(p)
+
+        delete_removed_videos(roots=[root])
+        delete_removed_photos(roots=[root])          # first photo sighting: the video one doesn't count
+        self.assertEqual(ApplicationError.objects.count(), 0)
+        delete_removed_videos(roots=[root])
+        delete_removed_photos(roots=[root])
+        alerts = ApplicationError.objects.filter(source='filepopulator.removal_guard.mass_missing')
+        self.assertEqual(alerts.count(), 2)          # one each: the video alert didn't block the photo one
+        self.assertEqual(alerts.filter(message__contains='photos tracked under').count(), 1)
+        self.assertEqual(alerts.filter(message__contains='videos tracked under').count(), 1)
+
+        for p in photos:                              # only the photos come back
+            open(p, 'w').close()
+        delete_removed_photos(roots=[root])
+        self.assertTrue(alerts.get(message__contains='photos tracked under').dismissed)
+        self.assertFalse(alerts.get(message__contains='videos tracked under').dismissed)
 
     @override_settings(REMOVAL_CONFIRM_COUNT=5, REMOVAL_BLOCK_MIN_COUNT=50)
     def test_batches_under_the_confirm_count_go_through_normally(self):

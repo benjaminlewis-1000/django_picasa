@@ -22,6 +22,11 @@ The rules, per configured root:
    (os.path.isfile() used to return False for those too) are treated as
    unknown and left alone.
 4. Each problem raises one ApplicationError per outage, not one per run.
+   A rule-2 block alerts only when two passes in a row see it (2026-12-24):
+   a move that straddles a scan (files leave the old folder after the walk
+   has passed the new one) looks exactly like a mass disappearance for one
+   pass and resolves on the next. Nothing is marked or deleted while it
+   waits. When a later pass no longer sees it, its alert is dismissed.
 5. Rows outside every configured root are never touched.
 
 A genuine removal the guards block (a whole folder deleted on purpose)
@@ -32,6 +37,7 @@ import os
 import stat
 
 from django.conf import settings
+from django.core.cache import cache
 from django.utils import timezone
 
 import common
@@ -41,6 +47,21 @@ MISSING = 'missing'
 UNKNOWN = 'unknown'
 
 ALERT_SOURCE = 'filepopulator.removal_guard'
+
+# How long a first sighting of a rule-2 block is remembered while waiting
+# for the next pass (the shared Redis cache; if it's lost, the alert just
+# comes one pass later).
+MASS_MISSING_PENDING_SECONDS = 2 * 24 * 3600
+
+
+def _mass_missing_pending_key(label, root):
+    return f'removal_guard.mass_missing_pending.{label}.{root}'
+
+
+def _mass_missing_alert_key(label, root):
+    # Text every mass_missing alert for this label and root contains, so a
+    # photo alert and a video alert for the same root are told apart.
+    return f"{label}s tracked under '{root}'"
 
 
 def file_status(path):
@@ -221,8 +242,18 @@ def run_removal_pass(model, roots, *, label, now=None):
             and n_new > settings.REMOVAL_BLOCK_FRACTION * len(rows)
         )
         needs_confirmation = n_new >= settings.REMOVAL_CONFIRM_COUNT
+        pending_key = _mass_missing_pending_key(label, root)
         if looks_like_bad_disk or needs_confirmation:
             summary['skipped_roots'][root] = f'{n_new} of {len(rows)} files newly missing at once'
+            if cache.get(pending_key) is None:
+                # First pass to see it: hold off, alert only if the next one does too.
+                cache.set(pending_key, now.isoformat(), MASS_MISSING_PENDING_SECONDS)
+                settings.LOGGER.warning(
+                    f"removal pass: {n_new} of the {len(rows)} {label}s under '{root}' went missing at "
+                    f"once; nothing marked. Alerting if the next pass still sees it (a move in "
+                    f"progress resolves itself). Mostly under: {_top_folders(newly_missing_files)}."
+                )
+                continue
             if looks_like_bad_disk:
                 why = (
                     f"more than {settings.REMOVAL_BLOCK_FRACTION:.0%} of them, which looks like the "
@@ -239,8 +270,21 @@ def run_removal_pass(model, roots, *, label, now=None):
                 f"or '{root}' for all of them)."
             )
             settings.LOGGER.error(f"removal pass: {message}")
-            alert_once(f'{ALERT_SOURCE}.mass_missing', f"'{root}'", message)
+            alert_once(f'{ALERT_SOURCE}.mass_missing', _mass_missing_alert_key(label, root), message)
             continue
+
+        # Not (or no longer) a mass disappearance: forget a first sighting,
+        # and dismiss an alert this resolved (files back, moved, or confirmed).
+        cache.delete(pending_key)
+        from common.models import ApplicationError
+        resolved = ApplicationError.objects.filter(
+            source=f'{ALERT_SOURCE}.mass_missing', dismissed=False,
+            message__contains=_mass_missing_alert_key(label, root),
+        ).update(dismissed=True, dismissed_at=now)
+        if resolved:
+            settings.LOGGER.info(
+                f"removal pass: '{root}' no longer has a mass disappearance of {label}s; "
+                f"dismissed {resolved} alert(s).")
 
         if newly_missing:
             summary['marked'] += model.objects.filter(pk__in=newly_missing).update(missing_since=now)
