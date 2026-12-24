@@ -50,22 +50,39 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
     - Video faces duplicating each other in the same frame: prevented at extraction and cleaned
       up 2026-12-23 (`dedupe_video_face_copies` now matches same-frame overlapping copies; sets
       with conflicting names are left for a person).
-    - **Proposed, not built (2026-12-23): re-pin every older video face** by re-running today's
-      extraction and reconciling the result onto the existing faces, keeping human decisions,
-      instead of more one-off fixes. Measured on 21 videos: ~0.9x real time (~5 days for the
-      library at the extraction cadence); 90% of old faces match one new group by thumbnail time
-      and box. The design saves the expensive compute per video and keeps applying a separate,
-      re-runnable step. Decisions made: unclear new faces and two-way matches go to the user;
-      faceless videos optional. **Storage built 2026-12-23** (`face_manager/video_face_data.py`):
-      one folder per video, `a/12/<uuid>/` (meta.json, tracks.npz, crops.npz), under
-      `settings.FACE_PIPELINE_DATA_ROOT` = `/face_pipeline` in the container =
-      `/mnt/fast_storage/backups/picasa/face_pipeline` on the host -- one copy, sent offsite by the
-      host's 1:30am `rclone sync` of `/mnt/fast_storage/backups` (which mirrors deletes, so a
-      mistaken wipe reaches offsite the next night; worst case is redoing the compute, no human
-      decisions live there). Not under `media_files` (Apache serves that). New `VideoFile`
-      fields (`filepopulator.0041`): `face_data_dir` (relative folder, set only once the folder
-      is complete), `face_data_version`, `face_pipeline_version` (applied to the faces).
-      `VideoFile.delete()` removes the folder. The compute and apply stages aren't built yet.
+    - **Re-pin every older video face (2026-12-23/24): compute stage built and running; apply
+      stage not built.** Re-run extraction and reconcile onto the existing faces, keeping human
+      decisions, instead of more one-off fixes. Decisions made: unclear new faces and two-way
+      matches go to the user; faceless videos run last.
+      - **Compute stage** (`VideoFaceExtractor.compute_video_face_data`): everything expensive,
+        in one pass -- decode, detect, track, each track's best 2 frames redetected with
+        insightface + facenet + LVFace-B embeddings, the clear-thumbnail check and the 200px
+        thumbnail crop; a track with no clear frame gets a nearby search (its own span) for one,
+        saved as an extra frame. No grouping, no Face changes. Runs inside `video_face_extraction`
+        after new videos (`tasks._run_repin_compute`, queue = processed videos not at the current
+        `FACE_DATA_VERSION`, with faces first, faceless last); off switch
+        `settings.VIDEO_FACE_REPIN_COMPUTE`. Timeouts count toward `MAX_VIDEO_TIMEOUT_RETRIES`;
+        a failure is saved as a failed-status file (so it isn't retried) plus an ApplicationError.
+        Estimate ~1.4x real time = ~2 weeks at 12.5 h/day.
+      - **Storage** (`face_manager/video_face_data.py`): one `.npz` per video named after its
+        `content_hash`, `b3/<hash>.npz` (256 folders -- OpenDrive lists each folder separately
+        every night, ~0.05 s each), under `settings.FACE_PIPELINE_DATA_ROOT` = `/face_pipeline` in
+        the container = `/mnt/fast_storage/backups/picasa/face_pipeline` on the host. One copy,
+        sent offsite by the host's 1:30am `rclone sync` of `/mnt/fast_storage/backups` (mirrors
+        deletes, so a mistaken wipe reaches offsite the next night; worst case is redoing the
+        compute -- no human decisions live there). Not under `media_files` (Apache serves that).
+        No path stored: `VideoFile.face_data_version` (saved version) and
+        `face_pipeline_version` (applied to the faces) only (`filepopulator.0041`/`0042`). Rows
+        sharing a hash share the file. Each run re-queues rows whose file is missing (more than
+        50 missing -> ApplicationError instead, no reset).
+      - **Version tracking:** `FACE_DATA_VERSION` is bumped by hand (= full recompute).
+        `test_compute_code_fingerprint_is_pinned` fails when the compute code changes: bump the
+        version, or re-pin `PINNED_COMPUTE_CODE_FINGERPRINT` if the output can't change. Model
+        files / library / ffmpeg versions are recorded in each file and in `environment.json`;
+        a change raises one ApplicationError.
+      - **Not yet (Part B):** new uploads still use the old extraction path (then join the
+        compute queue); switching them to "compute once, create faces from the saved data" gives
+        them LVFace-B and a checked thumbnail at creation.
     - **Fixed 2026-12-23: extraction's union step chained different people together.** Two
       tracks joined if either model's clustering grouped them, but the union never checked that
       the tracks weren't on screen at the same time, so it chained through one-sample tracks

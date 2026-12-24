@@ -1408,3 +1408,92 @@ class VideoFaceExtractorRealInferenceTests(TestCase):
         )
 
 
+
+    def test_compute_video_face_data_real_fixture(self):
+        """The re-pin's compute stage on a real video: every array lines up,
+        each saved frame has a decodable 200px crop and a clear flag, the
+        saved frames are the same ones today's extraction pools (same
+        embeddings), and the result survives a save/load round trip.
+        LVFace's model isn't in the test environment, so it's stubbed."""
+        import tempfile
+        import shutil
+        import lvface
+        from face_manager import video_face_data as vfd
+        from video_face_pipeline import (SEARCH_NOT_NEEDED, SEARCH_FOUND, SEARCH_NOT_FOUND,
+                                         SEARCH_FAILED)
+        unit = np.ones(512, dtype=np.float32) / np.sqrt(512)
+        fingerprint = vfd.process_code_fingerprint()   # before LVFace is stubbed
+        stages = []
+        with patch.object(lvface, 'embed_from_image_array', return_value=unit):
+            meta, arrays, crops = self.extractor.compute_video_face_data(
+                self.video, progress_cb=stages.append)
+        n_reps, n_tracks = len(crops), meta['n_tracks']
+        self.assertGreaterEqual(n_tracks, 1)
+        self.assertEqual(meta['n_reps'], n_reps)
+        self.assertEqual(stages[:4], ['ffprobe', 'detect_and_track', 'pool_representative_frames',
+                                      'check_and_embed'])
+        self.assertEqual(stages[-1], 'pack')
+        for key in ('rep_track', 'rep_frame', 'rep_seconds', 'rep_det_score', 'rep_clear',
+                    'rep_searched', 'rep_lvface_ok'):
+            self.assertEqual(arrays[key].shape, (n_reps,), key)
+        for key, shape in (('rep_box', (4,)), ('rep_kps', (5, 2)), ('rep_emb_if', (512,)),
+                           ('rep_emb_fn', (512,)), ('rep_lvface_b', (512,))):
+            self.assertEqual(arrays[key].shape, (n_reps,) + shape, key)
+        self.assertEqual(arrays['rep_emb_if'].dtype, np.float16)
+        self.assertTrue(arrays['rep_lvface_ok'].all())
+        self.assertEqual(meta['lvface_failed'], 0)
+        self.assertEqual(arrays['track_span'].shape, (n_tracks, 2))
+        self.assertEqual(set(arrays['track_search'].tolist())
+                         <= {SEARCH_NOT_NEEDED, SEARCH_FOUND, SEARCH_NOT_FOUND, SEARCH_FAILED}, True)
+        n_samples = len(arrays['sample_track'])
+        for key in ('sample_frame', 'sample_score'):
+            self.assertEqual(arrays[key].shape, (n_samples,), key)
+        self.assertEqual(arrays['sample_box'].shape, (n_samples, 4))
+        self.assertEqual(arrays['sample_kps'].shape, (n_samples, 10))
+        # Each track's searched frames exist only if none of its own was clear.
+        for ti in range(n_tracks):
+            own = (arrays['rep_track'] == ti) & ~arrays['rep_searched']
+            searched = (arrays['rep_track'] == ti) & arrays['rep_searched']
+            self.assertTrue(own.any())
+            if arrays['rep_clear'][own].any():
+                self.assertEqual(arrays['track_search'][ti], SEARCH_NOT_NEEDED)
+                self.assertFalse(searched.any())
+            else:
+                self.assertNotEqual(arrays['track_search'][ti], SEARCH_NOT_NEEDED)
+                self.assertEqual(searched.any(), arrays['track_search'][ti] == SEARCH_FOUND)
+        for crop in crops:
+            img = cv2.imdecode(np.frombuffer(crop, np.uint8), cv2.IMREAD_COLOR)
+            self.assertEqual(img.shape, (200, 200, 3))
+        self.assertEqual(meta['code_fingerprint'], fingerprint)
+        self.assertEqual(fingerprint, vfd.compute_code_fingerprint())
+        self.assertIn('libraries', meta['environment'])
+
+        # Same frames and embeddings as today's extraction pools.
+        fps, _, cands = self.extractor._compute_candidate_groups(self.video)
+        old = sorted(((r['frame_idx'], [float(v) for v in r['box']]) for c in cands for r in c['pooled_reps']),
+                     key=lambda x: (x[0], x[1]))
+        own_mask = ~arrays['rep_searched']
+        new = sorted(((int(f), [float(v) for v in b]) for f, b in
+                      zip(arrays['rep_frame'][own_mask], arrays['rep_box'][own_mask])),
+                     key=lambda x: (x[0], x[1]))
+        self.assertEqual([f for f, _ in old], [f for f, _ in new])
+        np.testing.assert_allclose([b for _, b in old], [b for _, b in new], atol=0.01)
+        self.assertAlmostEqual(meta['fps'], fps, places=6)
+        old_embs = {r['frame_idx']: r['emb_if'] for c in cands for r in c['pooled_reps']}
+        for f, e in zip(arrays['rep_frame'][own_mask], arrays['rep_emb_if'][own_mask]):
+            ref = old_embs[int(f)]
+            cos = float(e.astype(np.float32) @ ref / (np.linalg.norm(e.astype(np.float32)) * np.linalg.norm(ref)))
+            self.assertGreater(cos, 0.9999)
+
+        root = tempfile.mkdtemp(prefix='face_data_real_')
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        self.video.content_hash = 'ab' + '0' * 30
+        self.video.save()
+        with override_settings(FACE_PIPELINE_DATA_ROOT=root):
+            vfd.save_video_face_data(self.video, meta, arrays, crops)
+            self.video.refresh_from_db()
+            back = vfd.load_video_face_data(self.video, with_crops=True)
+        self.assertEqual(back['crops'], crops)
+        for k, v in arrays.items():
+            np.testing.assert_array_equal(back['arrays'][k], v, err_msg=k)
+        self.assertEqual(back['meta']['n_reps'], n_reps)

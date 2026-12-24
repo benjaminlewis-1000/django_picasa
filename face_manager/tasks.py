@@ -331,6 +331,7 @@ def process_video_faces(max_runtime_seconds=None, video_ids=None):
             settings.LOGGER.debug("Video face extraction is locked, exiting.")
             return
 
+        repin = not video_ids and getattr(settings, 'VIDEO_FACE_REPIN_COMPUTE', False)
         if video_ids:
             targeted = VideoFile.objects.filter(id__in=video_ids)
             for video in targeted:
@@ -344,7 +345,8 @@ def process_video_faces(max_runtime_seconds=None, video_ids=None):
             unprocessed = VideoFile.objects.filter(id__in=video_ids)
         else:
             unprocessed = VideoFile.objects.filter(isProcessed=False)
-        if not unprocessed.exists():
+        has_new = unprocessed.exists()
+        if not has_new and not (repin and _repin_compute_queue().exists()):
             settings.LOGGER.debug("No videos to extract faces from! Exiting.")
             return
 
@@ -354,146 +356,281 @@ def process_video_faces(max_runtime_seconds=None, video_ids=None):
         # armed. It used to load lazily, on the first video's first face
         # -- up to ~400s on a stale cache, counted against that one
         # video's budget, after its first face was already saved (audit
-        # item S1).
-        extractor.face_assigner
+        # item S1). Not needed when only re-pin compute runs.
+        if has_new:
+            extractor.face_assigner
         start_time = time.time()
-        for video in unprocessed:
-            if max_runtime_seconds is not None and (time.time() - start_time) >= max_runtime_seconds:
-                settings.LOGGER.debug(
-                    f"Video face extraction: time budget ({max_runtime_seconds}s) reached, "
-                    "stopping between videos."
-                )
-                break
+        _process_new_videos(extractor, unprocessed if has_new else [], start_time, max_runtime_seconds)
+        if repin:
+            _run_repin_compute(extractor, start_time, max_runtime_seconds)
+
+
+# _run_repin_compute stops a run after this many non-timeout failures in a row.
+REPIN_MAX_FAILURES_IN_A_ROW = 5
+
+
+def _repin_compute_queue():
+    """Videos still needing saved face data (the re-pin's compute stage):
+    already processed, extraction didn't fail, nothing saved at the current
+    FACE_DATA_VERSION. Fewest timeouts first (one that timed out goes to the
+    back), then videos with faces, oldest first; faceless videos last."""
+    from django.db.models import Exists, OuterRef
+    from face_manager.video_face_data import FACE_DATA_VERSION
+    has_faces = Exists(Face.objects.filter(source_video_file=OuterRef('pk')))
+    return (VideoFile.objects.filter(isProcessed=True, face_extraction_failed=False,
+                                     content_hash__regex=r'^[0-9a-f]{32}$')
+            .exclude(face_data_version=FACE_DATA_VERSION)
+            .annotate(has_faces=has_faces)
+            .order_by('face_extraction_timeout_count', '-has_faces', 'id'))
+
+
+def _arm_video_timer(video):
+    signal.signal(signal.SIGALRM, _check_video_timeout)
+    _video_timeout_state.clear()
+    _video_timeout_state['start'] = time.time()
+    _video_timeout_state['duration_seconds'] = video.duration_seconds or 0
+    signal.setitimer(
+        signal.ITIMER_REAL,
+        PER_VIDEO_TIMEOUT_CHECK_INTERVAL_SECONDS,
+        PER_VIDEO_TIMEOUT_CHECK_INTERVAL_SECONDS,
+    )
+
+
+def _disarm_video_timer():
+    signal.setitimer(signal.ITIMER_REAL, 0, 0)
+    _video_timeout_state.clear()
+
+
+def _run_repin_compute(extractor, start_time, max_runtime_seconds):
+    """The re-pin's compute stage, after new videos, in the same run and
+    lock: computes and saves each queued video's face data (decode, detect,
+    track, embed, check, search -- face_manager/video_face_data.py). Faces
+    aren't touched. Stops between videos at the run's time budget, so it
+    resumes next run from the queue.
+
+    A timeout counts toward MAX_VIDEO_TIMEOUT_RETRIES (face_extraction_
+    timeout_count, reset on success) and sends the video to the back of the
+    queue; at the cap, or on any other error, a failed-status file records
+    why, so the video isn't retried every run, and an ApplicationError is
+    raised."""
+    from face_manager import video_face_data as vfd
+    source = 'face_manager.tasks.process_video_faces.repin_compute'
+    try:
+        vfd.reset_missing_face_data()
+    except vfd.FaceDataRootMissing as e:
+        log_error(source, f'Re-pin compute skipped: {e}')
+        return
+    try:
+        vfd.check_environment(extractor)
+    except Exception as e:
+        # The environment check is a signal only; never let it stop compute.
+        settings.LOGGER.warning(f're-pin compute: environment check failed: {e}', exc_info=True)
+
+    def record_failure(video, message):
+        """False if even the failure record couldn't be written (e.g. a
+        full disk) -- the caller stops rather than computing every
+        remaining video only to fail at save."""
+        log_error(source, f'{video.filename}: {message}', related_video_id=video.id)
+        try:
+            vfd.save_video_face_data(video, {'error': message[:2000]}, {}, [], status=vfd.STATUS_FAILED)
+            return True
+        except Exception as e:
+            log_error(source, f'Re-pin compute stopped: could not record a failure for video '
+                              f'{video.id}: {type(e).__name__}: {e}')
+            return False
+
+    attempted = set()
+    saved = 0
+    failures_in_a_row = 0
+    while True:
+        if max_runtime_seconds is not None and (time.time() - start_time) >= max_runtime_seconds:
+            break
+        video = _repin_compute_queue().exclude(id__in=attempted).first()
+        if video is None:
+            break
+        attempted.add(video.id)
+        try:
+            _arm_video_timer(video)
             try:
-                signal.signal(signal.SIGALRM, _check_video_timeout)
-                _video_timeout_state.clear()
-                _video_timeout_state['start'] = time.time()
-                _video_timeout_state['duration_seconds'] = video.duration_seconds or 0
-                signal.setitimer(
-                    signal.ITIMER_REAL,
-                    PER_VIDEO_TIMEOUT_CHECK_INTERVAL_SECONDS,
-                    PER_VIDEO_TIMEOUT_CHECK_INTERVAL_SECONDS,
-                )
-                try:
-                    # All-or-nothing per video (audit item S1): every Face
-                    # this video gets, and its isProcessed mark, commit
-                    # together. A timeout, crash or worker kill partway
-                    # through leaves no faces behind, so the retry can't
-                    # create a second copy of them -- before this, each face
-                    # was committed as it was saved, and a timeout left
-                    # isProcessed=False with those faces still in place.
-                    with transaction.atomic():
-                        faces = extractor.process_video(video, progress_cb=_make_progress_callback())
-                        # Timer off before the bookkeeping, so it can't fire
-                        # between the faces and the processed mark.
-                        signal.setitimer(signal.ITIMER_REAL, 0, 0)
-                        _video_timeout_state.clear()
-                        video.isProcessed = True
-                        # Reset in case this video had previously timed out
-                        # a few times before eventually succeeding -- a
-                        # stale nonzero count would otherwise wrongly count
-                        # toward MAX_VIDEO_TIMEOUT_RETRIES if this video were
-                        # ever manually reset and reprocessed again.
-                        video.face_extraction_timeout_count = 0
-                        video.save()
-                except BaseException:
-                    # The rollback removed this attempt's Face rows but not
-                    # the thumbnail files it wrote.
-                    extractor.discard_unreferenced_thumbnails()
-                    raise
-                finally:
+                meta = extractor.compute_and_save_face_data(video, progress_cb=_make_progress_callback())
+            finally:
+                _disarm_video_timer()
+        except _VideoProcessingTimeout as exc:
+            count = video.face_extraction_timeout_count + 1
+            VideoFile.objects.filter(pk=video.pk).update(face_extraction_timeout_count=count)
+            if count >= MAX_VIDEO_TIMEOUT_RETRIES:
+                if not record_failure(video, f'compute timed out {count} times: {exc}'):
+                    break
+            else:
+                settings.LOGGER.warning(
+                    f're-pin compute timed out for {video.filename} (attempt {count}/'
+                    f'{MAX_VIDEO_TIMEOUT_RETRIES}), will retry: {exc}')
+            continue
+        except (vfd.FaceDataRootMissing, vfd.ComputeEnvironmentError) as exc:
+            log_error(source, f'Re-pin compute stopped: {exc}', related_video_id=video.id)
+            break
+        except Exception as exc:
+            settings.LOGGER.error(f're-pin compute failed for {video.filename}', exc_info=True)
+            if not record_failure(video, f'{type(exc).__name__}: {exc}'):
+                break
+            failures_in_a_row += 1
+            if failures_in_a_row >= REPIN_MAX_FAILURES_IN_A_ROW:
+                # Every video failing looks like a problem with the setup, not
+                # the videos; stop before marking the whole queue failed.
+                log_error(source, f'Re-pin compute stopped after {failures_in_a_row} failures in a row '
+                                  f'(last: {type(exc).__name__}: {exc}); check the setup before the next run.')
+                break
+            continue
+        failures_in_a_row = 0
+        saved += 1
+        if video.face_extraction_timeout_count:
+            VideoFile.objects.filter(pk=video.pk).update(face_extraction_timeout_count=0)
+        settings.LOGGER.info(
+            f"re-pin compute: video {video.id} saved ({meta['n_tracks']} tracks, {meta['n_reps']} frames, "
+            f"{meta['compute_seconds']:.0f}s for {video.duration_seconds or 0:.0f}s of video)")
+    settings.LOGGER.info(
+        f're-pin compute: {saved} video(s) saved this run, {_repin_compute_queue().count()} left')
+
+
+def _process_new_videos(extractor, unprocessed, start_time, max_runtime_seconds):
+    """New videos (isProcessed=False): one Face row per group, as before."""
+    for video in unprocessed:
+        if max_runtime_seconds is not None and (time.time() - start_time) >= max_runtime_seconds:
+            settings.LOGGER.debug(
+                f"Video face extraction: time budget ({max_runtime_seconds}s) reached, "
+                "stopping between videos."
+            )
+            break
+        try:
+            signal.signal(signal.SIGALRM, _check_video_timeout)
+            _video_timeout_state.clear()
+            _video_timeout_state['start'] = time.time()
+            _video_timeout_state['duration_seconds'] = video.duration_seconds or 0
+            signal.setitimer(
+                signal.ITIMER_REAL,
+                PER_VIDEO_TIMEOUT_CHECK_INTERVAL_SECONDS,
+                PER_VIDEO_TIMEOUT_CHECK_INTERVAL_SECONDS,
+            )
+            try:
+                # All-or-nothing per video (audit item S1): every Face
+                # this video gets, and its isProcessed mark, commit
+                # together. A timeout, crash or worker kill partway
+                # through leaves no faces behind, so the retry can't
+                # create a second copy of them -- before this, each face
+                # was committed as it was saved, and a timeout left
+                # isProcessed=False with those faces still in place.
+                with transaction.atomic():
+                    faces = extractor.process_video(video, progress_cb=_make_progress_callback())
+                    # Timer off before the bookkeeping, so it can't fire
+                    # between the faces and the processed mark.
                     signal.setitimer(signal.ITIMER_REAL, 0, 0)
                     _video_timeout_state.clear()
-            except _VideoProcessingTimeout as exc:
-                # A timeout is plausibly just resource contention
-                # (confirmed real 2026-09-17: several short, completely
-                # normal videos timed out purely because a concurrent
-                # CPU-heavy reclassification backfill was running at the
-                # same time, not because of anything wrong with the file
-                # itself) -- NOT marked isProcessed/face_extraction_failed
-                # like every other failure below, so it's retried
-                # automatically by a future scheduled run instead of
-                # needing a manual reset. But a genuinely-too-long video
-                # (not just contention) would otherwise retry forever,
-                # each attempt burning its own dynamically-computed budget
-                # -- face_extraction_timeout_count caps that at
-                # MAX_VIDEO_TIMEOUT_RETRIES, per the user's explicit call.
-                video.face_extraction_timeout_count += 1
-                if video.face_extraction_timeout_count >= MAX_VIDEO_TIMEOUT_RETRIES:
-                    settings.LOGGER.error(
-                        f"Video face extraction timed out for {video.filename} "
-                        f"{video.face_extraction_timeout_count} times -- giving up "
-                        f"and marking it a real failure: {exc}"
-                    )
-                    video.face_extraction_failed = True
-                    video.face_extraction_error = (
-                        f"Timed out {video.face_extraction_timeout_count} times: {exc}"
-                    )[:2000]
                     video.isProcessed = True
-                    log_error(
-                        'face_manager.tasks.process_video_faces',
-                        f"{video.filename} gave up after "
-                        f"{video.face_extraction_timeout_count} timeouts: {exc}",
-                        related_video_id=video.id,
-                    )
-                else:
-                    settings.LOGGER.warning(
-                        f"Video face extraction timed out for {video.filename} "
-                        f"(attempt {video.face_extraction_timeout_count}/"
-                        f"{MAX_VIDEO_TIMEOUT_RETRIES}) -- leaving unprocessed to "
-                        f"retry later rather than marking it a permanent failure: {exc}"
-                    )
-                video.save()
-                continue
-            except Exception as exc:
+                    # Reset in case this video had previously timed out
+                    # a few times before eventually succeeding -- a
+                    # stale nonzero count would otherwise wrongly count
+                    # toward MAX_VIDEO_TIMEOUT_RETRIES if this video were
+                    # ever manually reset and reprocessed again.
+                    video.face_extraction_timeout_count = 0
+                    video.save()
+            except BaseException:
+                # The rollback removed this attempt's Face rows but not
+                # the thumbnail files it wrote.
+                extractor.discard_unreferenced_thumbnails()
+                raise
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0, 0)
+                _video_timeout_state.clear()
+        except _VideoProcessingTimeout as exc:
+            # A timeout is plausibly just resource contention
+            # (confirmed real 2026-09-17: several short, completely
+            # normal videos timed out purely because a concurrent
+            # CPU-heavy reclassification backfill was running at the
+            # same time, not because of anything wrong with the file
+            # itself) -- NOT marked isProcessed/face_extraction_failed
+            # like every other failure below, so it's retried
+            # automatically by a future scheduled run instead of
+            # needing a manual reset. But a genuinely-too-long video
+            # (not just contention) would otherwise retry forever,
+            # each attempt burning its own dynamically-computed budget
+            # -- face_extraction_timeout_count caps that at
+            # MAX_VIDEO_TIMEOUT_RETRIES, per the user's explicit call.
+            video.face_extraction_timeout_count += 1
+            if video.face_extraction_timeout_count >= MAX_VIDEO_TIMEOUT_RETRIES:
                 settings.LOGGER.error(
-                    f"Video face extraction failed for {video.filename}", exc_info=True
+                    f"Video face extraction timed out for {video.filename} "
+                    f"{video.face_extraction_timeout_count} times -- giving up "
+                    f"and marking it a real failure: {exc}"
                 )
-                # Mark processed regardless of success/failure, same as
-                # find_and_encode_faces()'s corrupted-image handling --
-                # a video that fails for a real (non-timeout) reason
-                # shouldn't be retried forever on every scheduled run.
-                # face_extraction_failed/_error make this visible on
-                # server_stats and queryable, unlike FailedVideoFile
-                # (which is about ingestion, not face extraction).
                 video.face_extraction_failed = True
-                video.face_extraction_error = f"{type(exc).__name__}: {exc}"[:2000]
+                video.face_extraction_error = (
+                    f"Timed out {video.face_extraction_timeout_count} times: {exc}"
+                )[:2000]
                 video.isProcessed = True
                 log_error(
                     'face_manager.tasks.process_video_faces',
-                    f"{video.filename} failed: {type(exc).__name__}: {exc}",
+                    f"{video.filename} gave up after "
+                    f"{video.face_extraction_timeout_count} timeouts: {exc}",
                     related_video_id=video.id,
                 )
-                video.save()
-                continue
-
-            # isProcessed and the timeout-count reset were saved together
-            # with the faces, inside the transaction above.
-            settings.LOGGER.debug(
-                f"Video face extraction: {video.filename} -> {len(faces)} face group(s)."
+            else:
+                settings.LOGGER.warning(
+                    f"Video face extraction timed out for {video.filename} "
+                    f"(attempt {video.face_extraction_timeout_count}/"
+                    f"{MAX_VIDEO_TIMEOUT_RETRIES}) -- leaving unprocessed to "
+                    f"retry later rather than marking it a permanent failure: {exc}"
+                )
+            video.save()
+            continue
+        except Exception as exc:
+            settings.LOGGER.error(
+                f"Video face extraction failed for {video.filename}", exc_info=True
             )
+            # Mark processed regardless of success/failure, same as
+            # find_and_encode_faces()'s corrupted-image handling --
+            # a video that fails for a real (non-timeout) reason
+            # shouldn't be retried forever on every scheduled run.
+            # face_extraction_failed/_error make this visible on
+            # server_stats and queryable, unlike FailedVideoFile
+            # (which is about ingestion, not face extraction).
+            video.face_extraction_failed = True
+            video.face_extraction_error = f"{type(exc).__name__}: {exc}"[:2000]
+            video.isProcessed = True
+            log_error(
+                'face_manager.tasks.process_video_faces',
+                f"{video.filename} failed: {type(exc).__name__}: {exc}",
+                related_video_id=video.id,
+            )
+            video.save()
+            continue
 
-            # A prior failure/timeout-giveup for this exact video is no
-            # longer applicable now that it just succeeded -- auto-dismiss
-            # any ApplicationError row(s) still open about it, so the
-            # notification bell doesn't keep flagging a problem that's
-            # already resolved (2026-11-18, see
-            # ApplicationError.related_video_id's own docstring). Scoped to
-            # this video's id and still-undismissed rows only -- never
-            # touches a row already dismissed for some other reason.
-            from common.models import ApplicationError
-            from django.utils import timezone
-            ApplicationError.objects.filter(
-                source='face_manager.tasks.process_video_faces',
-                related_video_id=video.id, dismissed=False,
-            ).update(dismissed=True, dismissed_at=timezone.now())
+        # isProcessed and the timeout-count reset were saved together
+        # with the faces, inside the transaction above.
+        settings.LOGGER.debug(
+            f"Video face extraction: {video.filename} -> {len(faces)} face group(s)."
+        )
 
-            # New faces that got no clear thumbnail (audit item H6) -- one
-            # alert for the video, raised only now that its faces committed.
-            from face_manager import video_geometry
-            flagged = getattr(extractor, 'flagged_face_ids', None)
-            if isinstance(flagged, list) and flagged:
-                video_geometry.alert_new_video_faces(video, flagged)
+        # A prior failure/timeout-giveup for this exact video is no
+        # longer applicable now that it just succeeded -- auto-dismiss
+        # any ApplicationError row(s) still open about it, so the
+        # notification bell doesn't keep flagging a problem that's
+        # already resolved (2026-11-18, see
+        # ApplicationError.related_video_id's own docstring). Scoped to
+        # this video's id and still-undismissed rows only -- never
+        # touches a row already dismissed for some other reason.
+        from common.models import ApplicationError
+        from django.utils import timezone
+        ApplicationError.objects.filter(
+            source='face_manager.tasks.process_video_faces',
+            related_video_id=video.id, dismissed=False,
+        ).update(dismissed=True, dismissed_at=timezone.now())
+
+        # New faces that got no clear thumbnail (audit item H6) -- one
+        # alert for the video, raised only now that its faces committed.
+        from face_manager import video_geometry
+        flagged = getattr(extractor, 'flagged_face_ids', None)
+        if isinstance(flagged, list) and flagged:
+            video_geometry.alert_new_video_faces(video, flagged)
 
 @shared_task(ignore_result=True, name='face_manager.reencode')
 def reencode_missing_faces():

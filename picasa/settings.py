@@ -615,6 +615,13 @@ if 'test' in sys.argv[:2]:
         },
     }
 
+# Video face re-pin, compute stage (2026-12-24): after new videos, each
+# video_face_extraction run computes and saves face data for older videos
+# (face_manager/tasks.py _run_repin_compute). Set False to stop it; a run
+# then only handles new videos. Off under `manage.py test` so the existing
+# task tests don't run it -- its own tests turn it on.
+VIDEO_FACE_REPIN_COMPUTE = 'test' not in sys.argv[:2]
+
 
 # Internationalization
 # https://docs.djangoproject.com/en/2.2/topics/i18n/

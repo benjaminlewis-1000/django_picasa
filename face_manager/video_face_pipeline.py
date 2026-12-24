@@ -44,6 +44,7 @@ import json
 import numpy as np
 import os
 import subprocess
+import time
 import torch
 import torchvision.ops.boxes as bops
 
@@ -128,6 +129,10 @@ FACENET_INPUT_SIZE = 160
 # compiled tape with near-continuous faces, which just falls back to the
 # pre-existing second-decode path instead of risking unbounded memory use.
 MAX_CACHED_FRAME_BYTES = 1_500_000_000
+
+# track_search codes in the saved face data (compute_video_face_data): whether a
+# track none of whose frames was clear got a searched clear frame.
+SEARCH_NOT_NEEDED, SEARCH_FOUND, SEARCH_NOT_FOUND, SEARCH_FAILED = 0, 1, 2, 3
 
 
 def _best_overlapping_candidate(boxes, scores, track_box, min_score):
@@ -1828,6 +1833,218 @@ class VideoFaceExtractor(object):
             })
 
         return fps, frame_pixels, candidates
+
+    # --- Saved face data: the compute stage (video face re-pin, 2026-12-24) ---
+
+    @staticmethod
+    def thumbnail_order(reps, frame_h, frame_w, margin=2):
+        """Reps in thumbnail preference order: boxes not clipped against
+        the frame edge first, largest first; then clipped ones, largest
+        first (same rule _compute_candidate_groups() uses)."""
+        def area(rep):
+            l, t, r, b = rep['box']
+            return max(0, r - l) * max(0, b - t)
+
+        def clipped(rep):
+            l, t, r, b = rep['box']
+            return l <= margin or t <= margin or r >= frame_w - margin or b >= frame_h - margin
+
+        return (sorted([r for r in reps if not clipped(r)], key=area, reverse=True)
+                + sorted([r for r in reps if clipped(r)], key=area, reverse=True))
+
+    def compute_video_face_data(self, video_obj: VideoFile, progress_cb=None):
+        """Everything expensive about one video's faces, in one pass, for
+        saving (face_manager/video_face_data.py): decode, detect, track,
+        drop short tracks; each track's best frames redetected and given
+        insightface, facenet and LVFace-B embeddings, the clear-thumbnail
+        check and the 200px thumbnail crop; and for a track none of whose
+        frames is clear, a search nearby (its own span) for a clear frame
+        of the same subject, saved as an extra frame. No grouping and no
+        DB writes: grouping and Face rows are made from the saved data, so
+        they can be re-done without decoding the video again.
+
+        Returns (meta, arrays, crops). arrays holds per-sample track data
+        (sample_*), per-track data (track_*) and per-saved-frame data
+        (rep_*); crops[i] is rep i's thumbnail as JPEG bytes."""
+        import lvface
+        from face_manager import video_face_data
+        code_fingerprint = video_face_data.process_code_fingerprint()
+        if progress_cb is None:
+            progress_cb = lambda stage: None
+        stage_starts = []
+
+        def enter(name):
+            stage_starts.append((name, time.time()))
+            progress_cb(name)
+
+        video_path = video_obj.filename
+        enter('ffprobe')
+        probe = ffprobe_info(video_path)
+        width, height, ffprobe_fps, field_order, rotation, color_transfer, sar_scale_width = probe
+        vf_filter = build_vf_filter(field_order, color_transfer, sar_scale_width=sar_scale_width)
+        if sar_scale_width is not None:
+            width = sar_scale_width
+
+        enter('detect_and_track')
+        tracks, stride, total_frames, frame_cache, cache_capped = self._detect_and_track(
+            video_path, width, height, ffprobe_fps, vf_filter)
+        n_raw_tracks = len(tracks)
+        tracks = _filter_short_tracks(tracks)
+        # Real fps from the decoded frame count, as _compute_candidate_groups().
+        duration = video_obj.duration_seconds
+        fps = (total_frames / duration) if (duration and total_frames) else ffprobe_fps
+
+        frame_pixels = {}
+        if tracks:
+            enter('pool_representative_frames')
+            frame_pixels = self._pool_representative_frames(
+                video_path, width, height, vf_filter, tracks,
+                frame_cache=frame_cache, cache_capped=cache_capped)
+        frame_cache = None
+        frame_h, frame_w = (next(iter(frame_pixels.values())).shape[:2]
+                            if frame_pixels else (height, width))
+
+        check_det = self.check_det_model
+        reps, crops = [], []
+        counts = {'lvface_failed': 0, 'search_found': 0, 'search_not_found': 0, 'search_failed': 0}
+
+        def add_rep(ti, frame, frame_idx, seconds, box, kps, det_score, emb_if, emb_fn, searched):
+            kps = np.asarray(kps, dtype=np.float32).reshape(5, 2)
+            ok, buf = cv2.imencode('.jpg', self._square_thumbnail(frame, box))
+            if not ok:
+                raise RuntimeError(f'video {video_obj.id}: JPEG encode of a face thumbnail failed')
+            # The check sees the thumbnail after its JPEG round trip, exactly
+            # as video_geometry.frame_thumbnail_is_clear() does.
+            clear = bool(video_geometry.thumbnail_has_clear_face(
+                cv2.imdecode(buf, cv2.IMREAD_COLOR), check_det))
+            try:
+                lv = lvface.embed_from_image_array(frame, kps, input_is_bgr=True, size='B')
+            except VideoProcessingTimeout:
+                raise
+            except Exception as e:
+                settings.LOGGER.warning(f'video {video_obj.id}: LVFace-B failed for a frame: {e}')
+                lv = None
+            if lv is None:
+                counts['lvface_failed'] += 1
+            reps.append({
+                'track': ti, 'frame_idx': int(frame_idx), 'seconds': float(seconds),
+                'box': [float(v) for v in box], 'kps': kps, 'det_score': float(det_score),
+                'emb_if': np.asarray(emb_if, dtype=np.float32), 'emb_fn': np.asarray(emb_fn, dtype=np.float32),
+                'lvface_b': lv, 'clear': clear, 'searched': searched,
+            })
+            crops.append(buf.tobytes())
+
+        if tracks:
+            enter('check_and_embed')
+        for ti, t in enumerate(tracks):
+            for rep in t['reps']:
+                add_rep(ti, frame_pixels[rep['frame_idx']], rep['frame_idx'], rep['frame_idx'] / fps,
+                        rep['box'], rep['kps'], rep['det_score'], rep['emb_if'], rep['emb_fn'],
+                        searched=False)
+        frame_pixels = None
+
+        # A track none of whose frames shows a clear face: look nearby for a
+        # frame that does (same subject = box overlap), as _choose_thumbnail()
+        # does for a whole group -- per track here, since grouping happens
+        # later, from the saved data.
+        track_search = np.zeros(len(tracks), dtype=np.int8)
+        needs_search = [ti for ti in range(len(tracks))
+                        if not any(r['clear'] for r in reps if r['track'] == ti)
+                        and any(r['track'] == ti for r in reps)]
+        if needs_search:
+            enter('search_clear_frames')
+        for ti in needs_search:
+            mine = [r for r in reps if r['track'] == ti and not r['searched']]
+            best = self.thumbnail_order(mine, frame_h, frame_w)[0]
+            span = tracks[ti]['span']
+            try:
+                found = video_geometry.find_clear_frame(
+                    video_obj, best['seconds'], best['box'], self, probe,
+                    time_range=video_geometry.span_window(span[0] / fps, span[1] / fps))
+            except VideoProcessingTimeout:
+                raise
+            except Exception as e:
+                settings.LOGGER.warning(
+                    f'video {video_obj.id}: clear-frame search failed for track {ti}: {e}')
+                track_search[ti] = SEARCH_FAILED
+                counts['search_failed'] += 1
+                continue
+            if found is None:
+                track_search[ti] = SEARCH_NOT_FOUND
+                counts['search_not_found'] += 1
+                continue
+            frame, box, kps, det_score, secs = found
+            add_rep(ti, frame, round(secs * fps), secs, box, kps, det_score,
+                    self._encode_insightface(frame, kps), self._encode_facenet(frame, kps),
+                    searched=True)
+            track_search[ti] = SEARCH_FOUND
+            counts['search_found'] += 1
+
+        enter('pack')
+        n = len(reps)
+
+        def stack(key, shape, dtype):
+            return (np.array([r[key] for r in reps], dtype=dtype).reshape((n,) + shape) if n
+                    else np.zeros((0,) + shape, dtype=dtype))
+
+        lv = np.full((n, 512), np.nan, dtype=np.float16)
+        for i, r in enumerate(reps):
+            if r['lvface_b'] is not None:
+                lv[i] = r['lvface_b']
+        sample_counts = [len(t['frames']) for t in tracks]
+        arrays = {
+            'track_span': (np.array([t['span'] for t in tracks], dtype=np.int64).reshape(-1, 2)),
+            'track_search': track_search,
+            'sample_track': np.repeat(np.arange(len(tracks), dtype=np.int32), sample_counts),
+            'sample_frame': np.array([f for t in tracks for f in t['frames']], dtype=np.int64),
+            'sample_box': np.array([b for t in tracks for b in t['boxes']], dtype=np.float32).reshape(-1, 4),
+            'sample_score': np.array([s for t in tracks for s in t['scores']], dtype=np.float32),
+            'sample_kps': np.array([np.asarray(k, dtype=np.float32).reshape(10) for t in tracks for k in t['kps']],
+                                   dtype=np.float32).reshape(-1, 10),
+            'rep_track': stack('track', (), np.int32),
+            'rep_frame': stack('frame_idx', (), np.int64),
+            'rep_seconds': stack('seconds', (), np.float64),
+            'rep_box': stack('box', (4,), np.float32),
+            'rep_kps': stack('kps', (5, 2), np.float32),
+            'rep_det_score': stack('det_score', (), np.float32),
+            'rep_emb_if': stack('emb_if', (512,), np.float16),
+            'rep_emb_fn': stack('emb_fn', (512,), np.float16),
+            'rep_lvface_b': lv,
+            'rep_lvface_ok': np.array([r['lvface_b'] is not None for r in reps], dtype=bool),
+            'rep_clear': stack('clear', (), bool),
+            'rep_searched': stack('searched', (), bool),
+        }
+        end = time.time()
+        stage_seconds = {}
+        for i, (name, start) in enumerate(stage_starts):
+            stop = stage_starts[i + 1][1] if i + 1 < len(stage_starts) else end
+            stage_seconds[name] = round(stop - start, 2)
+        if getattr(self, '_environment', None) is None:
+            self._environment = video_face_data.environment_fingerprint(self)
+        meta = {
+            'fps': fps, 'ffprobe_fps': ffprobe_fps, 'stride': stride, 'total_frames': total_frames,
+            'duration_seconds': duration, 'frame_height': int(frame_h), 'frame_width': int(frame_w),
+            'field_order': field_order, 'color_transfer': color_transfer, 'rotation': rotation,
+            'sar_scale_width': sar_scale_width, 'n_raw_tracks': n_raw_tracks, 'n_tracks': len(tracks),
+            'n_reps': n, **counts, 'stage_seconds': stage_seconds,
+            'compute_seconds': round(end - stage_starts[0][1], 2),
+            'code_fingerprint': code_fingerprint,
+            'environment': self._environment,
+        }
+        return meta, arrays, crops
+
+    def compute_and_save_face_data(self, video_obj: VideoFile, progress_cb=None):
+        """compute_video_face_data() + save. Returns the saved meta."""
+        from face_manager import video_face_data
+        meta, arrays, crops = self.compute_video_face_data(video_obj, progress_cb=progress_cb)
+        if meta['n_reps'] and meta['lvface_failed'] == meta['n_reps']:
+            raise video_face_data.ComputeEnvironmentError(
+                f"LVFace-B failed for all {meta['n_reps']} frames of video {video_obj.id} -- "
+                f"is the model missing or broken? Not saved.")
+        if progress_cb is not None:
+            progress_cb('save_face_data')
+        video_face_data.save_video_face_data(video_obj, meta, arrays, crops)
+        return meta
 
     def process_video(self, video_obj: VideoFile, progress_cb=None):
         """Runs the full pipeline for one VideoFile and creates one Face
