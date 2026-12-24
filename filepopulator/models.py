@@ -1976,6 +1976,16 @@ class VideoFile(models.Model):
     playback_path = models.CharField(max_length=1024, null=True, blank=True)
     transcode_error = models.TextField(null=True, blank=True)
 
+    # Saved face-pipeline data for this video (added 2026-12-23 for the
+    # video face re-pin, see face_manager/video_face_data.py): the folder
+    # path relative to settings.FACE_PIPELINE_DATA_ROOT ("a/12/<uuid>"),
+    # set only once the folder is complete; the version of what's saved
+    # there; and the version applied to this video's Face rows. NULL =
+    # not saved / not applied yet.
+    face_data_dir = models.CharField(max_length=64, null=True, blank=True)
+    face_data_version = models.CharField(max_length=32, null=True, blank=True)
+    face_pipeline_version = models.CharField(max_length=32, null=True, blank=True)
+
     # Mirrors ImageFile.collections exactly -- "visible from" (plural),
     # distinct from directory.collection's "home" (singular). Gains an
     # additional entry when a LATER scan of a different collection
@@ -2036,6 +2046,10 @@ class VideoFile(models.Model):
                 os.remove(os.path.join(settings.VIDEO_TRANSCODE_ROOT, self.transcoded_path))
             except Exception:
                 pass
+
+        if self.face_data_dir:
+            from face_manager.video_face_data import remove_video_face_data_dir
+            remove_video_face_data_dir(self.face_data_dir)
 
         super(VideoFile, self).delete()
 

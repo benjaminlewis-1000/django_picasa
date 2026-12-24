@@ -56,9 +56,16 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
       library at the extraction cadence); 90% of old faces match one new group by thumbnail time
       and box. The design saves the expensive compute per video and keeps applying a separate,
       re-runnable step. Decisions made: unclear new faces and two-way matches go to the user;
-      faceless videos optional; `VideoFile.face_pipeline_version` approved. Saved data goes in
-      `/mnt/data/picasa_face_pipeline/a/12/<uuid>/` (backed up by the nightly `/mnt/data` rsync),
-      pointed to from the DB -- schema/mount plan not yet approved.
+      faceless videos optional. **Storage built 2026-12-23** (`face_manager/video_face_data.py`):
+      one folder per video, `a/12/<uuid>/` (meta.json, tracks.npz, crops.npz), under
+      `settings.FACE_PIPELINE_DATA_ROOT` = `/face_pipeline` in the container =
+      `/mnt/fast_storage/backups/picasa/face_pipeline` on the host -- one copy, sent offsite by the
+      host's 1:30am `rclone sync` of `/mnt/fast_storage/backups` (which mirrors deletes, so a
+      mistaken wipe reaches offsite the next night; worst case is redoing the compute, no human
+      decisions live there). Not under `media_files` (Apache serves that). New `VideoFile`
+      fields (`filepopulator.0041`): `face_data_dir` (relative folder, set only once the folder
+      is complete), `face_data_version`, `face_pipeline_version` (applied to the faces).
+      `VideoFile.delete()` removes the folder. The compute and apply stages aren't built yet.
     - **Fixed 2026-12-23: extraction's union step chained different people together.** Two
       tracks joined if either model's clustering grouped them, but the union never checked that
       the tracks weren't on screen at the same time, so it chained through one-sample tracks

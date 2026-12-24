@@ -82,6 +82,11 @@ services:
       # it's a genuinely separate mount point, not just "outside the
       # allowlist." Host directory already exists.
       - ${VIDEO_TRANSCODE_ROOT}:/video_transcoded
+      # Saved video face-pipeline data, one folder per video
+      # (face_manager/video_face_data.py). In the backups folder, which
+      # the host's nightly rclone sends offsite; deliberately not under
+      # MEDIA_FILES_LOCATION, which Apache serves.
+      - /mnt/fast_storage/backups/picasa/face_pipeline:/face_pipeline
       - ${TEST_PHOTOS_FILEPOPULATE}:/test_imgs_filepopulate
       - ${MEDIA_FILES_LOCATION}:/media
       - ${LOG_LOCATION}:/var/log/picasa

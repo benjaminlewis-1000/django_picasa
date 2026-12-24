@@ -78,6 +78,11 @@ if in_docker:
     # see load_videos_into_db()) can't wander into it even by accident,
     # not just "isn't in the allowlist."
     VIDEO_TRANSCODE_ROOT = '/video_transcoded'
+    # Saved video face-pipeline data, one folder per video (see
+    # face_manager/video_face_data.py). Host side lives in the backups
+    # folder (/mnt/fast_storage/backups/picasa/face_pipeline), which the
+    # host's nightly rclone already sends offsite; not served by Apache.
+    FACE_PIPELINE_DATA_ROOT = '/face_pipeline'
     TEST_IMG_DIR_FILEPOPULATE = '/test_imgs_filepopulate'
     ALLOWED_HOSTS = ['localhost',
         '127.0.0.1', 
@@ -118,6 +123,7 @@ else:
     UPLOAD_STAGING_DIR = os.path.join(PHOTO_ROOT, 'aggregated', 'uploaded')
     VIDEO_ROOT = '/home/benjamin/git_repos/picasa_files/actual_videos'
     VIDEO_TRANSCODE_ROOT = os.path.join(PROJECT_ROOT, 'video_transcoded')
+    FACE_PIPELINE_DATA_ROOT = os.path.join(PROJECT_ROOT, 'face_pipeline_data')
     TEST_IMG_DIR_FILEPOPULATE = '/home/benjamin/git_repos/picasa_files/test_imgs'
 
     STATIC_URL = 'http://localhost/static/'
