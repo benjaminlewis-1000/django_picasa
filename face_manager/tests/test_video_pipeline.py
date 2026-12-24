@@ -193,28 +193,124 @@ class VideoFaceUnionMergeTests(unittest.TestCase):
     independent clusterings -- the user's own explicit call for this
     pipeline (fewer final groups, some wrong merges acceptable)."""
 
+    @staticmethod
+    def _apart(n):
+        # n tracks, none on screen at the same time.
+        return {i: (10 * i, 10 * i + 5) for i in range(n)}
+
     def test_union_of_disjoint_groupings_combines_via_either(self):
         from video_face_pipeline import _union_merge_groups
         # Model A groups (0,1) together and (2,3) together; model B
         # groups (1,2) together -- the union should chain all 4 into one.
         grouping_a = {0: 'x', 1: 'x', 2: 'y', 3: 'y'}
         grouping_b = {0: 'p', 1: 'q', 2: 'q', 3: 'r'}
-        final = _union_merge_groups(4, grouping_a, grouping_b)
+        final = _union_merge_groups(self._apart(4), [grouping_a, grouping_b])
         self.assertEqual(len({final[0], final[1], final[2], final[3]}), 1)
 
     def test_agreement_on_separation_keeps_tracks_apart(self):
         from video_face_pipeline import _union_merge_groups
         grouping_a = {0: 'x', 1: 'y'}
         grouping_b = {0: 'p', 1: 'q'}
-        final = _union_merge_groups(2, grouping_a, grouping_b)
+        final = _union_merge_groups(self._apart(2), [grouping_a, grouping_b])
         self.assertNotEqual(final[0], final[1])
 
     def test_single_grouping_passthrough(self):
         from video_face_pipeline import _union_merge_groups
         grouping = {0: 'x', 1: 'x', 2: 'y'}
-        final = _union_merge_groups(3, grouping)
+        final = _union_merge_groups(self._apart(3), [grouping])
         self.assertEqual(final[0], final[1])
         self.assertNotEqual(final[0], final[2])
+
+    def test_chain_through_same_time_tracks_is_refused(self):
+        # Video 8165's real shape: Liam (L) -[model A]- 1 -[model B]- 2
+        # -[model A]- 3 -[model B]- Nathaniel (N), where track 2 is on
+        # screen at the same moment as L. Neither model put L with N, and
+        # a plain union joined them anyway.
+        from video_face_pipeline import _union_merge_groups
+        L, t1, t2, t3, N = range(5)
+        spans = {L: (100, 100), t1: (200, 200), t2: (100, 100),
+                 t3: (300, 300), N: (400, 450)}
+        grouping_a = {L: 'x', t1: 'x', t2: 'y', t3: 'y', N: 'z'}
+        grouping_b = {L: 'p', t1: 'q', t2: 'q', t3: 'r', N: 'r'}
+        final = _union_merge_groups(spans, [grouping_a, grouping_b])
+        self.assertNotEqual(final[L], final[N])
+        self.assertNotEqual(final[L], final[t2])
+
+    def test_closest_join_is_tried_first(self):
+        # Track 0 and track 2 are on screen together, so only one of them
+        # can join track 1: the closer one should win.
+        from video_face_pipeline import _union_merge_groups
+        spans = {0: (0, 10), 1: (20, 30), 2: (5, 15)}
+        grouping_a = {0: 'x', 1: 'x', 2: 'y'}
+        grouping_b = {0: 'p', 1: 'q', 2: 'q'}
+        dist_a = np.full((3, 3), 0.8)
+        dist_b = np.full((3, 3), 0.3)
+        final = _union_merge_groups(spans, [grouping_a, grouping_b],
+                                    distances=[dist_a, dist_b])
+        self.assertEqual(final[1], final[2])
+        self.assertNotEqual(final[0], final[1])
+        # Without distances, joins go in grouping order: 0 joins 1 first.
+        final = _union_merge_groups(spans, [grouping_a, grouping_b])
+        self.assertEqual(final[0], final[1])
+        self.assertNotEqual(final[1], final[2])
+
+    def test_random_groupings_never_put_same_time_tracks_together(self):
+        from video_face_pipeline import _union_merge_groups
+        rng = np.random.default_rng(0)
+        for _ in range(200):
+            n = int(rng.integers(2, 30))
+            starts = rng.integers(0, 100, n)
+            spans = {i: (int(s), int(s + rng.integers(0, 15))) for i, s in enumerate(starts)}
+            groupings = [{i: int(rng.integers(0, 4)) for i in range(n)} for _ in range(2)]
+            dists = [rng.random((n, n)) for _ in range(2)]
+            final = _union_merge_groups(spans, groupings, distances=dists)
+            for a in range(n):
+                for b in range(a + 1, n):
+                    if final[a] == final[b]:
+                        sa, sb = spans[a], spans[b]
+                        self.assertTrue(sa[1] < sb[0] or sb[1] < sa[0])
+
+    def test_matches_plain_union_when_nothing_overlaps(self):
+        from video_face_pipeline import _union_merge_groups
+        rng = np.random.default_rng(1)
+        for _ in range(50):
+            n = int(rng.integers(2, 20))
+            groupings = [{i: int(rng.integers(0, 3)) for i in range(n)} for _ in range(2)]
+            final = _union_merge_groups(self._apart(n), groupings)
+            # plain union-find over the same groupings
+            parent = list(range(n))
+            def find(x):
+                while parent[x] != x:
+                    x = parent[x]
+                return x
+            for g in groupings:
+                for a in range(n):
+                    for b in range(n):
+                        if g[a] == g[b]:
+                            parent[find(a)] = find(b)
+            for a in range(n):
+                for b in range(n):
+                    self.assertEqual(final[a] == final[b], find(a) == find(b))
+
+
+class VideoFaceTrackDistanceTests(unittest.TestCase):
+    def test_mean_distance_between_tracks(self):
+        from video_face_pipeline import _track_distance_matrix
+        e0, e1 = np.eye(4)[0], np.eye(4)[1]
+        # track 0: two copies of e0; track 1: e0 and e1; track 2: no reps
+        embs = [e0, e0 * 3, e0, e1]
+        track_id = [0, 0, 1, 1]
+        d = _track_distance_matrix(embs, track_id, 3)
+        self.assertAlmostEqual(d[0, 0], 0.0, places=5)
+        # half the pairs are 0 apart, half sqrt(2)
+        self.assertAlmostEqual(d[0, 1], np.sqrt(2) / 2, places=5)
+        self.assertAlmostEqual(d[1, 0], d[0, 1], places=6)
+        self.assertTrue(np.isinf(d[2, 0]) and np.isinf(d[0, 2]) and np.isinf(d[2, 2]))
+
+    def test_no_reps_at_all(self):
+        from video_face_pipeline import _track_distance_matrix
+        d = _track_distance_matrix([], [], 2)
+        self.assertTrue(np.isinf(d).all())
 
 
 class MatchRedetectCandidatesTests(unittest.TestCase):

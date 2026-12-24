@@ -39,6 +39,7 @@ import insightface.app.common
 from insightface.app import FaceAnalysis
 from insightface.model_zoo import model_zoo
 from insightface.utils import face_align
+import itertools
 import json
 import numpy as np
 import os
@@ -283,35 +284,75 @@ def _cluster_track_faces(face_embeddings, face_track_id, track_spans,
     return {ti: next(iter(labels_set)) for ti, labels_set in track_to_label.items()}
 
 
-def _union_merge_groups(n_tracks, *groupings):
-    """groupings: any number of dict track_idx -> label (from separate
-    clustering passes, e.g. one per embedding model). Returns a dict
-    track_idx -> final_group_id, where two tracks land in the same final
-    group if EITHER input grouping placed them together (union, not
-    intersection -- the user's own explicit call: fewer final groups,
-    some wrong merges acceptable, rather than agreement-gating)."""
-    parent = list(range(n_tracks))
+def _track_distance_matrix(face_embeddings, face_track_id, n_tracks):
+    """(n_tracks, n_tracks) mean distance between two tracks'
+    representative frames (euclidean on unit vectors, as the clustering
+    uses). A track with no representative frame gets inf."""
+    dist = np.full((n_tracks, n_tracks), np.inf)
+    face_embeddings = np.asarray(face_embeddings, dtype=np.float32)
+    face_track_id = np.asarray(face_track_id, dtype=int)
+    if len(face_embeddings) == 0:
+        return dist
+    normed = face_embeddings / np.linalg.norm(face_embeddings, axis=1, keepdims=True)
+    face_dist = squareform(pdist(normed, metric='euclidean'))
+    onehot = np.zeros((len(face_embeddings), n_tracks))
+    onehot[np.arange(len(face_embeddings)), face_track_id] = 1.0
+    counts = onehot.sum(axis=0)
+    has = counts > 0
+    sums = onehot.T @ face_dist @ onehot
+    dist[np.ix_(has, has)] = sums[np.ix_(has, has)] / np.outer(counts[has], counts[has])
+    return dist
 
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
 
-    def union(x, y):
-        rx, ry = find(x), find(y)
-        if rx != ry:
-            parent[rx] = ry
+def _union_merge_groups(track_spans, groupings, distances=None):
+    """Combine several clusterings of one video's tracks (one per
+    embedding model) into final groups. track_spans: dict track_idx ->
+    (first_sample, last_sample), keys 0..n-1. groupings: list of dict
+    track_idx -> label. distances: optional list (same order as
+    groupings) of (n, n) track distance matrices; joins are tried
+    closest first, else in grouping order. Returns dict track_idx ->
+    final_group_id.
 
-    for grouping in groupings:
+    Two tracks join if EITHER clustering put them together (union, not
+    intersection -- the user's call: fewer final groups), EXCEPT a join
+    is refused when any track on one side is on screen at the same time
+    as any track on the other: one person can't be in two places at
+    once. Each clustering already refuses same-time pairs, but a plain
+    union didn't, so it chained different people together through short
+    tracks, alternating models (found 2026-12-23: Liam and Nathaniel
+    joined via four one-sample tracks in video 8165; one group held 65 of
+    that video's 70 tracks)."""
+    n_tracks = len(track_spans)
+    spans = np.array([track_spans[ti] for ti in range(n_tracks)]).reshape(n_tracks, 2)
+    same_time = ~((spans[:, 1][:, None] < spans[:, 0][None, :])
+                  | (spans[:, 1][None, :] < spans[:, 0][:, None]))
+
+    candidates = []
+    for gi, grouping in enumerate(groupings):
         by_label = {}
         for ti, label in grouping.items():
             by_label.setdefault(label, []).append(ti)
         for members in by_label.values():
-            for m in members[1:]:
-                union(members[0], m)
+            for a, b in itertools.combinations(sorted(members), 2):
+                d = float(distances[gi][a, b]) if distances is not None else 0.0
+                candidates.append((d, gi, a, b))
+    candidates.sort()
 
-    return {ti: find(ti) for ti in range(n_tracks)}
+    group_of = list(range(n_tracks))
+    members_of = {ti: [ti] for ti in range(n_tracks)}
+    for _, _, a, b in candidates:
+        ga, gb = group_of[a], group_of[b]
+        if ga == gb:
+            continue
+        if same_time[np.ix_(members_of[ga], members_of[gb])].any():
+            continue
+        if len(members_of[ga]) < len(members_of[gb]):
+            ga, gb = gb, ga
+        for ti in members_of[gb]:
+            group_of[ti] = ga
+        members_of[ga].extend(members_of.pop(gb))
+
+    return {ti: group_of[ti] for ti in range(n_tracks)}
 
 
 def _trimmed_centroid(embeddings, sim_floor=CENTROID_OUTLIER_SIM_FLOOR):
@@ -1725,7 +1766,11 @@ class VideoFaceExtractor(object):
         progress_cb('clustering')
         groups_if = _cluster_track_faces(embs_if, face_track_id, track_spans)
         groups_fn = _cluster_track_faces(embs_fn, face_track_id, track_spans)
-        final_group_of = _union_merge_groups(len(tracks), groups_if, groups_fn)
+        final_group_of = _union_merge_groups(
+            track_spans, [groups_if, groups_fn],
+            distances=[_track_distance_matrix(embs_if, face_track_id, len(tracks)),
+                       _track_distance_matrix(embs_fn, face_track_id, len(tracks))],
+        )
 
         groups = {}
         for ti, gid in final_group_of.items():

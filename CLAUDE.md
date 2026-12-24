@@ -55,8 +55,16 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
       instead of more one-off fixes. Measured on 21 videos: ~0.9x real time (~5 days for the
       library at the extraction cadence); 90% of old faces match one new group by thumbnail time
       and box. The design saves the expensive compute per video and keeps applying a separate,
-      re-runnable step. Waiting on the user's decisions and a schema OK
-      (`VideoFile.face_pipeline_version`).
+      re-runnable step. Decisions made: unclear new faces and two-way matches go to the user;
+      faceless videos optional; `VideoFile.face_pipeline_version` approved. Saved data goes in
+      `/mnt/data/picasa_face_pipeline/a/12/<uuid>/` (backed up by the nightly `/mnt/data` rsync),
+      pointed to from the DB -- schema/mount plan not yet approved.
+    - **Fixed 2026-12-23: extraction's union step chained different people together.** Two
+      tracks joined if either model's clustering grouped them, but the union never checked that
+      the tracks weren't on screen at the same time, so it chained through one-sample tracks
+      (video 8165: Liam and Nathaniel in one group holding 65 of 70 tracks). `_union_merge_groups`
+      now refuses a join when any track on one side overlaps any on the other in time, trying
+      the closest joins first. Faces already extracted keep their old grouping until the re-pin.
 - **TODO (2026-12-20): wire "confirm these deletions" into the frontend.** The removal-pass
   guard (`filepopulator/removal_guard.py`) holds off on deleting rows when a root is missing/
   empty, when more than half of a root vanishes, or when `REMOVAL_CONFIRM_COUNT` (500)+ files go
