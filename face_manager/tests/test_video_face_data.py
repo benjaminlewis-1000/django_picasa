@@ -68,6 +68,11 @@ class VideoFaceDataTests(TestCase):
         self.assertEqual(data['crops'], self.crops)
         self.assertIsNone(vfd.load_video_face_data(self.video)['crops'])
 
+    def test_modes_not_world_writable(self):
+        path = vfd.save_video_face_data(self.video, {}, self.arrays, self.crops)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
+        self.assertEqual(os.stat(os.path.dirname(path)).st_mode & 0o777, 0o755)
+
     def test_string_arrays_allowed(self):
         vfd.save_video_face_data(self.video, {}, {'names': np.array(['a', 'bc'])}, [])
         self.video.refresh_from_db()

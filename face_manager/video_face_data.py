@@ -81,6 +81,11 @@ def data_path(content_hash):
 
 
 def _chown(path):
+    # The container's umask is 0, so set modes explicitly (not world-writable).
+    try:
+        os.chmod(path, 0o755 if os.path.isdir(path) else 0o644)
+    except OSError:
+        pass
     uid = getattr(settings, 'UPLOAD_FILE_OWNER_UID', None)
     gid = getattr(settings, 'UPLOAD_FILE_OWNER_GID', None)
     if uid is None or gid is None:
@@ -341,8 +346,10 @@ def environment_fingerprint(extractor):
         path = getattr(model, 'model_file', None)
         models[name] = {'file': os.path.basename(path), 'sha256': _file_sha256(path)} if path else None
     try:
-        import torch
-        fn_path = os.path.join(torch.hub.get_dir(), 'checkpoints', '20180402-114759-vggface2.pt')
+        # facenet_pytorch keeps its weights under <torch home>/checkpoints
+        # (TORCH_HOME=/models/torch_home in the container), not the hub dir.
+        import torch.hub
+        fn_path = os.path.join(torch.hub._get_torch_home(), 'checkpoints', '20180402-114759-vggface2.pt')
     except Exception:
         fn_path = None
     models['facenet'] = {'file': os.path.basename(fn_path), 'sha256': _file_sha256(fn_path)} if fn_path else None
