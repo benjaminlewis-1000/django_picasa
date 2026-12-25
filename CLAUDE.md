@@ -110,9 +110,14 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
   file doesn't count. The 7 image faces among the current 13 are validated tags on 3 photos
   that only fail *strict* PIL decoding -- a tolerant decode would recover them (audit G2,
   not built).
-- **Log rotation (2026-12-25, audit L1): config in `dockerize/logrotate_django_picasa`, needs
-  a one-time `sudo install` to `/etc/logrotate.d/` (instructions in the file).** Also removed
-  the warnings every Python process logged at startup, and halved the per-new-face debug lines.
+- **Log rotation (2026-12-25, audit L1): a daily Celery beat task, `common.rotate_logs`
+  (1:45am), runs the container's `logrotate` over `LOG_DIR/*.log`** (`common/log_rotation.py`:
+  copytruncate, past 100 MB, 8 gzipped copies, state in `LOG_DIR/.logrotate.state`). No host
+  setup. Run as root, logrotate skips a config file it doesn't trust (not root-owned, or
+  group/world-writable -- everything under `/code` is host-owned) and still exits 0, so the
+  config is written to a root-only temp file each run and any `error:` line counts as a failure
+  (ApplicationError). Also removed the warnings every Python process logged at startup, and
+  halved the per-new-face debug lines.
 - **Known duplicate videos are no longer re-hashed by every scan (2026-12-25, audit S11).**
   `add_videos_from_root_dir()` now skips a `DuplicateVideoFile` path whose file is still the
   original's size (a size change still goes through `create_video_file()` as a replacement).

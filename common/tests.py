@@ -764,3 +764,160 @@ class FetchAutheliaIdentityTests(TestCase):
 
         with self.assertRaises(AutheliaUnreachable):
             fetch_authelia_identity({})
+
+
+class RotateLogDirTests(TestCase):
+    def setUp(self):
+        import tempfile
+        self.log_dir = tempfile.mkdtemp()
+        # Same as the real LOG_DIR: world-writable, which is what makes
+        # logrotate need the `su` line.
+        os.chmod(self.log_dir, 0o777)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.log_dir, ignore_errors=True)
+
+    def _completed(self, returncode=0, stdout='', stderr=''):
+        import subprocess
+        return subprocess.CompletedProcess(args=['logrotate'], returncode=returncode, stdout=stdout, stderr=stderr)
+
+    def test_real_logrotate_rotates_a_big_log_and_leaves_a_small_one(self):
+        # Runs the real binary, so it also catches the silent failure
+        # this module exists to avoid: logrotate ignoring a config it
+        # doesn't trust (wrong owner or mode) and still exiting 0.
+        import gzip
+        import shutil
+        from common.log_rotation import rotate_log_dir, ROTATE_COUNT
+        from common.models import ApplicationError
+
+        if shutil.which('logrotate') is None:
+            self.skipTest('logrotate not installed')
+        if os.geteuid() != 0:
+            self.skipTest('needs root, like the celery worker in the container')
+
+        big = os.path.join(self.log_dir, 'picasa_debug.log')
+        with open(big, 'wb') as f:
+            f.write(b'first line\n')
+            f.truncate(101 * 1024 * 1024)  # sparse: past the 100M threshold, no real disk use
+        small = os.path.join(self.log_dir, 'picasa_important.log')
+        with open(small, 'w') as f:
+            f.write('small\n')
+        for path in (big, small):
+            os.chown(path, 1000, 1000)
+
+        self.assertTrue(rotate_log_dir(self.log_dir))
+
+        self.assertEqual(os.path.getsize(big), 0)
+        rotated = big + '.1.gz'
+        self.assertTrue(os.path.exists(rotated))
+        self.assertEqual(os.stat(rotated).st_uid, 1000)
+        with gzip.open(rotated, 'rb') as f:
+            self.assertEqual(f.readline(), b'first line\n')
+        self.assertEqual(os.path.getsize(small), len('small\n'))
+        self.assertFalse(os.path.exists(small + '.1.gz'))
+        self.assertTrue(os.path.exists(os.path.join(self.log_dir, '.logrotate.state')))
+        self.assertFalse(ApplicationError.objects.exists())
+        self.assertGreater(ROTATE_COUNT, 1)
+
+    def test_config_targets_the_dir_and_runs_as_the_logs_owner(self):
+        from common.log_rotation import build_config
+
+        path = os.path.join(self.log_dir, 'a.log')
+        open(path, 'w').close()
+        st = os.stat(path)
+
+        config = build_config(self.log_dir + '/')
+
+        self.assertIn(f'{self.log_dir}/*.log {{', config)
+        self.assertIn(f'su {st.st_uid} {st.st_gid}', config)
+        self.assertIn('copytruncate', config)
+
+    @patch('common.log_rotation.subprocess.run')
+    def test_clean_run_records_no_error(self, mock_run):
+        from common.log_rotation import rotate_log_dir
+        from common.models import ApplicationError
+
+        mock_run.return_value = self._completed()
+
+        self.assertTrue(rotate_log_dir(self.log_dir))
+        self.assertFalse(ApplicationError.objects.exists())
+
+    @patch('common.log_rotation.subprocess.run')
+    def test_nonzero_exit_is_an_application_error(self, mock_run):
+        from common.log_rotation import rotate_log_dir
+        from common.models import ApplicationError
+
+        mock_run.return_value = self._completed(returncode=1, stderr='error: something broke\n')
+
+        self.assertFalse(rotate_log_dir(self.log_dir))
+        self.assertIn('something broke', ApplicationError.objects.get().message)
+
+    @patch('common.log_rotation.subprocess.run')
+    def test_error_line_with_exit_zero_is_still_an_application_error(self, mock_run):
+        # Exactly what logrotate does when it skips an untrusted config.
+        from common.log_rotation import rotate_log_dir
+        from common.models import ApplicationError
+
+        mock_run.return_value = self._completed(
+            returncode=0,
+            stderr='error: Ignoring /tmp/x.conf because the file owner is wrong (should be root or user with uid 0).\n',
+        )
+
+        self.assertFalse(rotate_log_dir(self.log_dir))
+        self.assertIn('file owner is wrong', ApplicationError.objects.get().message)
+
+    @patch('common.log_rotation.subprocess.run')
+    def test_missing_binary_is_an_application_error(self, mock_run):
+        from common.log_rotation import rotate_log_dir
+        from common.models import ApplicationError
+
+        mock_run.side_effect = FileNotFoundError('logrotate')
+
+        self.assertFalse(rotate_log_dir(self.log_dir))
+        self.assertIn("isn't installed", ApplicationError.objects.get().message)
+
+    @patch('common.log_rotation.subprocess.run')
+    def test_timeout_is_an_application_error(self, mock_run):
+        import subprocess
+        from common.log_rotation import rotate_log_dir
+        from common.models import ApplicationError
+
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd='logrotate', timeout=5)
+
+        self.assertFalse(rotate_log_dir(self.log_dir, timeout=5))
+        self.assertIn("didn't finish", ApplicationError.objects.get().message)
+
+    @patch('common.log_rotation.subprocess.run')
+    def test_temp_config_is_root_only_and_removed_afterwards(self, mock_run):
+        import stat
+        from common.log_rotation import rotate_log_dir
+
+        seen = {}
+
+        def fake_run(cmd, **kwargs):
+            config_path = cmd[-1]
+            st = os.stat(config_path)
+            seen['path'] = config_path
+            seen['mode'] = stat.S_IMODE(st.st_mode)
+            seen['uid'] = st.st_uid
+            return self._completed()
+
+        mock_run.side_effect = fake_run
+
+        rotate_log_dir(self.log_dir)
+
+        self.assertEqual(seen['mode'] & 0o022, 0)  # not group/world-writable
+        self.assertEqual(seen['uid'], os.geteuid())
+        self.assertFalse(os.path.exists(seen['path']))
+
+    @patch('common.tasks.rotate_log_dir')
+    def test_task_rotates_settings_log_dir(self, mock_rotate):
+        from common.tasks import rotate_logs
+
+        rotate_logs()
+
+        mock_rotate.assert_called_once_with(settings.LOG_DIR)
+
+    def test_task_is_scheduled(self):
+        self.assertEqual(settings.CELERY_BEAT_SCHEDULE['rotate_logs']['task'], 'common.rotate_logs')

@@ -7,6 +7,7 @@ from django.utils import timezone
 
 from common.advisory_lock import advisory_lock
 from common.error_log import log_error
+from common.log_rotation import rotate_log_dir
 from common.models import TaskHeartbeat
 from common.schema_health import find_stale_models
 
@@ -70,6 +71,16 @@ def check_task_heartbeats():
 
             settings.LOGGER.error(f"check_task_heartbeats: {message}")
             log_error('common.tasks.check_task_heartbeats', message, related_heartbeat_task_name=task_name)
+
+
+@shared_task(ignore_result=True, name='common.rotate_logs')
+def rotate_logs():
+    """Daily log rotation for settings.LOG_DIR -- see common/log_rotation.py."""
+    with advisory_lock('common.rotate_logs') as acquired:
+        if not acquired:
+            settings.LOGGER.debug("rotate_logs already running, exiting.")
+            return
+        rotate_log_dir(settings.LOG_DIR)
 
 
 @shared_task(ignore_result=True, name='common.check_schema_freshness')

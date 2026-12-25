@@ -81,6 +81,10 @@ RUN DEBIAN_FRONTEND=noninteractive apt install -y postgresql # postgresql-contri
 # camera info, rotation matrix) -- ffprobe alone is weaker at reliably
 # surfacing manufacturer/QuickTime metadata atoms across camera brands.
 RUN DEBIAN_FRONTEND=noninteractive apt install -y ffmpeg libimage-exiftool-perl
+# logrotate: run by the common.rotate_logs beat task (common/log_rotation.py).
+# The image already had it as a dependency of another package; named here
+# so a rebuild can't quietly drop it.
+RUN DEBIAN_FRONTEND=noninteractive apt install -y logrotate
 RUN rm -r /var/lib/apt/lists
 
 # startup.sh is no longer baked into the image here -- it's part of the

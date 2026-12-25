@@ -794,6 +794,13 @@ CELERY_BEAT_SCHEDULE = {
         # registered task's own ~weekly cadence; same off-peak window.
         'schedule': crontab(minute='25', hour='1'),
     },
+   'rotate_logs': {
+        'task': 'common.rotate_logs',
+        # Rotates LOG_DIR/*.log once they pass 100 MB (common/
+        # log_rotation.py). Daily is plenty at ~20 MB/day; 1:45am, after
+        # the other nightly jobs above and before db_picasa's 2am backup.
+        'schedule': crontab(minute='45', hour='1'),
+    },
    'check_schema_freshness': {
         'task': 'common.check_schema_freshness',
         # Every 5 minutes, deliberately much more frequent than this
