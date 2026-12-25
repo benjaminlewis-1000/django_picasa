@@ -370,6 +370,55 @@ class VideoIngestionTests(TestCase):
         create_video_file(changing_path)
         self.assertTrue(VideoFile.objects.filter(filename=changing_path).exists())
 
+    def test_scan_leaves_a_known_duplicate_alone(self):
+        # Audit S11 (2026-12-19): the scan used to treat every known
+        # duplicate as a new file, so the record ping-ponged (deleted one
+        # scan, re-hashed and re-created the next).
+        long_enough = self._long_enough_files()
+        if not long_enough:
+            self.skipTest("no fixture in VIDEO_DIR clears MIN_VIDEO_DURATION_SECONDS")
+        work_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work_dir, ignore_errors=True)
+        ext = os.path.splitext(long_enough[0])[1]
+        shutil.copy(os.path.join(self.VIDEO_DIR, long_enough[0]), os.path.join(work_dir, 'a_orig' + ext))
+        dup_path = os.path.join(work_dir, 'b_copy' + ext)
+        shutil.copy(os.path.join(work_dir, 'a_orig' + ext), dup_path)
+
+        add_videos_from_root_dir([work_dir])
+        record_id = DuplicateVideoFile.objects.get(filename=dup_path).id
+
+        with mock.patch.object(
+            _video_scripts_module, 'compute_video_content_hash',
+            wraps=_video_scripts_module.compute_video_content_hash,
+        ) as hashed:
+            add_videos_from_root_dir([work_dir])
+            add_videos_from_root_dir([work_dir])
+        hashed.assert_not_called()
+        self.assertEqual(DuplicateVideoFile.objects.get(filename=dup_path).id, record_id)
+
+    def test_scan_rechecks_a_duplicate_whose_file_was_replaced(self):
+        long_enough = self._long_enough_files()
+        sizes = {f: os.path.getsize(os.path.join(self.VIDEO_DIR, f)) for f in long_enough}
+        if len(set(sizes.values())) < 2:
+            self.skipTest("need 2 real fixtures of different sizes in VIDEO_DIR")
+        first = long_enough[0]
+        other = next(f for f in long_enough if sizes[f] != sizes[first])
+        work_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work_dir, ignore_errors=True)
+        ext = os.path.splitext(first)[1]
+        shutil.copy(os.path.join(self.VIDEO_DIR, first), os.path.join(work_dir, 'a_orig' + ext))
+        dup_path = os.path.join(work_dir, 'b_copy' + ext)
+        shutil.copy(os.path.join(work_dir, 'a_orig' + ext), dup_path)
+        add_videos_from_root_dir([work_dir])
+        self.assertTrue(DuplicateVideoFile.objects.filter(filename=dup_path).exists())
+
+        os.remove(dup_path)
+        shutil.copy(os.path.join(self.VIDEO_DIR, other), dup_path)
+        add_videos_from_root_dir([work_dir])
+        self.assertFalse(DuplicateVideoFile.objects.filter(filename=dup_path).exists())
+        add_videos_from_root_dir([work_dir])
+        self.assertTrue(VideoFile.objects.filter(filename=dup_path).exists())
+
 
 class VideoDirectoryCollectionTests(TestCase):
     """create_video_file() resolves+sets Directory.collection on a newly

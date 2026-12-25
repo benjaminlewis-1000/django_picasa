@@ -239,9 +239,6 @@ def _heic_style_exif(image):
 
 
 # logging.basicConfig(filename='example.log',level=logging.DEBUG)
-settings.LOGGER.warning("TODO: Need to handle thumbnails in this better")
-settings.LOGGER.warning("TODO: May want to handle bad files more gracefully.")
-settings.LOGGER.warning("TODO: More logic is needed to see if the file has changed at all, instead of just hash")
 
 # Latitude and longitude validators that accomodate out-of-GPS coordinates for
 # default "not there" values.

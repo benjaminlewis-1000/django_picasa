@@ -42,7 +42,7 @@ from rest_framework.response import Response
 from rest_framework.reverse import reverse, reverse_lazy
 from rest_framework.views import APIView
 from django.utils.functional import SimpleLazyObject
-from face_manager.tasks import api_bulk_operation
+from common.task_by_name import TaskByName
 from time import sleep
 import api.serializers as api_ser
 from api.models import FrontendSetting, ScheduleRule, SlideshowConfig, resolve_active_slideshow_config
@@ -77,6 +77,10 @@ from filters.mixins import (
 
 
 background_queue = Queue()
+
+# By name, not imported from face_manager.tasks: importing that module loads
+# the ML stack into every web worker (see common/task_by_name.py).
+process_video_faces = TaskByName('face_manager.video_face_extraction')
 
 # How much extra room to leave around a face's own bounding box when
 # generating a person's highlight image (FaceViewSet.highlight_from_face).
@@ -2910,7 +2914,6 @@ class VideoFaceExtractionViewSet(viewsets.ViewSet):
 
     def create(self, request):
         from filepopulator.models import VideoFile
-        from face_manager.tasks import process_video_faces
 
         video_ids = request.data.get('video_ids')
         if video_ids is not None:

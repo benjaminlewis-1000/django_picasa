@@ -30,23 +30,29 @@ from face_manager import video_geometry
 from face_manager.video_timeout import VideoProcessingTimeout
 from filepopulator.models import VideoFile
 from io import BytesIO
-from scipy.optimize import linear_sum_assignment
-from scipy.spatial.distance import pdist, squareform
-from sklearn.cluster import AgglomerativeClustering
 import av
 import cv2
-import insightface.app.common
-from insightface.app import FaceAnalysis
-from insightface.model_zoo import model_zoo
-from insightface.utils import face_align
 import itertools
 import json
 import numpy as np
 import os
 import subprocess
 import time
-import torch
-import torchvision.ops.boxes as bops
+
+# Heavy libraries load on first use, not at import: the web workers import
+# this module for ffprobe_info/extract_frame_near_timestamp (video
+# face_source), which need none of them (see common/lazy_import.py).
+from common.lazy_import import LazyAttr, LazyModule
+linear_sum_assignment = LazyAttr('scipy.optimize', 'linear_sum_assignment')
+pdist = LazyAttr('scipy.spatial.distance', 'pdist')
+squareform = LazyAttr('scipy.spatial.distance', 'squareform')
+AgglomerativeClustering = LazyAttr('sklearn.cluster', 'AgglomerativeClustering')
+insightface = LazyModule('insightface', 'insightface.app.common')
+FaceAnalysis = LazyAttr('insightface.app', 'FaceAnalysis')
+model_zoo = LazyAttr('insightface.model_zoo', 'model_zoo')
+face_align = LazyAttr('insightface.utils', 'face_align')
+torch = LazyModule('torch')
+bops = LazyModule('torchvision.ops.boxes')
 
 # ---------------------------------------------------------------------------
 # Constants -- every value here was empirically validated this session

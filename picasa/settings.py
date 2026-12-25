@@ -178,9 +178,6 @@ ch.setLevel(logging.ERROR)
 ch.setFormatter(formatter)
 LOGGER.addHandler(ch)
 
-if in_docker:
-    LOGGER.warning("Allowed hosts is wrong in docker")
-
 LOGGER.debug(f"Are we in production? {production}")
 
 SITE_ROOT = os.path.dirname(os.path.realpath(__file__))

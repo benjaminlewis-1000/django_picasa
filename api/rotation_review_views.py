@@ -28,8 +28,12 @@ from rest_framework.views import APIView
 
 import common
 from api.mobile_views import _clamped_limit
-from face_manager.tasks import correct_image_rotation_ids_task
+from common.task_by_name import TaskByName
 from filepopulator.models import ImageFile
+
+# By name, not imported from face_manager.tasks: importing that module loads
+# the ML stack into every web worker (see common/task_by_name.py).
+correct_image_rotation_ids_task = TaskByName('face_manager.correct_image_rotation_ids')
 
 # A seed is only ever used inside a parameterized RawSQL value, never
 # string-formatted into the SQL itself -- this whitelist is just to keep

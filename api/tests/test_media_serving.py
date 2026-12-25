@@ -632,7 +632,7 @@ class VideoFaceExtractionApiTests(ApiTestCase):
         self.assertEqual(resp.data['results'][0]['id'], failed.id)
         self.assertEqual(resp.data['results'][0]['face_extraction_error'], 'boom')
 
-    @mock.patch('face_manager.tasks.process_video_faces.delay')
+    @mock.patch('api.views.process_video_faces.delay')
     def test_trigger_with_no_body_queues_all_currently_failed_videos(self, mock_delay):
         failed1 = self._make_failed_video('/videos/trigger_test/f1.mp4')
         failed2 = self._make_failed_video('/videos/trigger_test/f2.mp4')
@@ -643,14 +643,14 @@ class VideoFaceExtractionApiTests(ApiTestCase):
         called_ids = mock_delay.call_args.kwargs['video_ids']
         self.assertEqual(set(called_ids), {failed1.id, failed2.id})
 
-    @mock.patch('face_manager.tasks.process_video_faces.delay')
+    @mock.patch('api.views.process_video_faces.delay')
     def test_trigger_with_no_body_and_nothing_failed_is_a_no_op(self, mock_delay):
         self._make_video('/videos/trigger_test/ok.mp4', isProcessed=True)
         resp = self.client.post("/api/video_face_extraction/", {}, format='json')
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         mock_delay.assert_not_called()
 
-    @mock.patch('face_manager.tasks.process_video_faces.delay')
+    @mock.patch('api.views.process_video_faces.delay')
     def test_trigger_with_specific_failed_video_id(self, mock_delay):
         failed = self._make_failed_video()
         resp = self.client.post(
@@ -659,7 +659,7 @@ class VideoFaceExtractionApiTests(ApiTestCase):
         self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED)
         mock_delay.assert_called_once_with(max_runtime_seconds=None, video_ids=[failed.id])
 
-    @mock.patch('face_manager.tasks.process_video_faces.delay')
+    @mock.patch('api.views.process_video_faces.delay')
     def test_trigger_with_max_runtime_seconds(self, mock_delay):
         failed = self._make_failed_video()
         resp = self.client.post(
@@ -669,7 +669,7 @@ class VideoFaceExtractionApiTests(ApiTestCase):
         self.assertEqual(resp.status_code, status.HTTP_202_ACCEPTED)
         mock_delay.assert_called_once_with(max_runtime_seconds=600, video_ids=[failed.id])
 
-    @mock.patch('face_manager.tasks.process_video_faces.delay')
+    @mock.patch('api.views.process_video_faces.delay')
     def test_already_succeeded_video_id_is_rejected(self, mock_delay):
         succeeded = self._make_video('/videos/trigger_test/ok.mp4', isProcessed=True)
         resp = self.client.post(
@@ -678,7 +678,7 @@ class VideoFaceExtractionApiTests(ApiTestCase):
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
         mock_delay.assert_not_called()
 
-    @mock.patch('face_manager.tasks.process_video_faces.delay')
+    @mock.patch('api.views.process_video_faces.delay')
     def test_unknown_video_id_is_rejected(self, mock_delay):
         resp = self.client.post(
             "/api/video_face_extraction/", {'video_ids': [999999]}, format='json'
@@ -686,7 +686,7 @@ class VideoFaceExtractionApiTests(ApiTestCase):
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
         mock_delay.assert_not_called()
 
-    @mock.patch('face_manager.tasks.process_video_faces.delay')
+    @mock.patch('api.views.process_video_faces.delay')
     def test_empty_video_ids_list_is_rejected(self, mock_delay):
         resp = self.client.post(
             "/api/video_face_extraction/", {'video_ids': []}, format='json'
@@ -694,7 +694,7 @@ class VideoFaceExtractionApiTests(ApiTestCase):
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
         mock_delay.assert_not_called()
 
-    @mock.patch('face_manager.tasks.process_video_faces.delay')
+    @mock.patch('api.views.process_video_faces.delay')
     def test_non_integer_video_ids_rejected(self, mock_delay):
         resp = self.client.post(
             "/api/video_face_extraction/", {'video_ids': ['abc']}, format='json'

@@ -23,7 +23,6 @@ import filepopulator
 
 # Create your models here
 
-settings.LOGGER.warning("TODO: Implement model for faces")
 
 def face_thumbnail_path(instance, filename):
     first_dir = filename[:2]

@@ -89,6 +89,34 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
       (video 8165: Liam and Nathaniel in one group holding 65 of 70 tracks). `_union_merge_groups`
       now refuses a join when any track on one side overlaps any on the other in time, trying
       the closest joins first. Faces already extracted keep their old grouping until the re-pin.
+- **Web workers stay light (2026-12-25, audit P7/R1).** Each gunicorn worker used to load the
+  whole ML stack (~730 MB: torch, torchvision, sklearn, insightface) via `face_manager.tasks`
+  imports, and gained thread pools sized to all 28 cores (56 threads at start, ~118 after a
+  day; the oldest, busiest workers were the ones that ignored SIGTERM on graceful reloads).
+  Now ~160 MB and 2 threads:
+  - The web side queues tasks by name (`common.task_by_name.TaskByName`), never by importing
+    `face_manager.tasks`. Don't add imports of `face_manager.tasks`, `face_extract_encode`,
+    `assign_faces` etc. to anything the URL conf reaches; `api/tests/test_web_imports.py`
+    fails if `api.urls` or the face_source video helpers load torch/sklearn/insightface.
+    (Left as is: a collection face-floor change still imports `face_manager.tasks` lazily from
+    `PhotoCollection.save()` -- rare, admin-only.)
+  - `video_face_pipeline.py`'s heavy imports are lazy stand-ins (`common/lazy_import.py`), so
+    the function source -- which the re-pin code fingerprint hashes -- didn't change.
+  - `picasa/wsgi.py` caps OpenBLAS/OpenMP/MKL/OpenCV at 1 thread, for gunicorn only.
+- **Re-encode retry cap (2026-12-25, audit G1).** The hourly re-encode retried faces whose
+  image/video can't be read every hour forever (13 faces, ~20 failures a day each). Now
+  `face_manager/reencode_backoff.py` counts failures in the cache; after 5 a face is skipped
+  for 30 days and one ApplicationError per run lists who gave up and why. A missing source
+  file doesn't count. The 7 image faces among the current 13 are validated tags on 3 photos
+  that only fail *strict* PIL decoding -- a tolerant decode would recover them (audit G2,
+  not built).
+- **Log rotation (2026-12-25, audit L1): config in `dockerize/logrotate_django_picasa`, needs
+  a one-time `sudo install` to `/etc/logrotate.d/` (instructions in the file).** Also removed
+  the warnings every Python process logged at startup, and halved the per-new-face debug lines.
+- **Known duplicate videos are no longer re-hashed by every scan (2026-12-25, audit S11).**
+  `add_videos_from_root_dir()` now skips a `DuplicateVideoFile` path whose file is still the
+  original's size (a size change still goes through `create_video_file()` as a replacement).
+  It used to re-hash all ~2,200 of them (a full MD5 each) every two hours.
 - **TODO (2026-12-20): wire "confirm these deletions" into the frontend.** The removal-pass
   guard (`filepopulator/removal_guard.py`) holds off on deleting rows when a root is missing/
   empty, when more than half of a root vanishes, or when `REMOVAL_CONFIRM_COUNT` (500)+ files go

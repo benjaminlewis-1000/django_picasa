@@ -5,7 +5,7 @@ from django.db.models import F, Q
 from django.db.models.expressions import RawSQL
 from face_manager.models import Person, Face
 from face_manager.safe_save import face_snapshot, save_face_if_unchanged
-from face_manager import video_geometry
+from face_manager import reencode_backoff, video_geometry
 from filepopulator.models import ImageFile, below_collection_floor
 from insightface.app import FaceAnalysis
 import ctypes
@@ -915,13 +915,12 @@ class FaceExtractor(object):
 
         thumb_hash = self.hash_numpy_array(face_thumbnail)
         thumb_filename = f'{img_obj.pixel_hash}_{img_obj.file_hash}_facehash_{thumb_hash[:10]}.jpg'
-        settings.LOGGER.debug(f"New face object is populated for file {img_obj.filename}, thumbnail hash {thumb_hash[:10]}, {thumb_filename}")
         # Load a ContentFile into the thumbnail field so it gets saved
         new_face.face_thumbnail.save(thumb_filename, ContentFile(temp_thumb.read())) 
         temp_thumb.close()
 
         new_face.save()
-        settings.LOGGER.debug(f"New face id is: {new_face.id}")
+        settings.LOGGER.debug(f"New face {new_face.id} in {img_obj.filename}")
 
     def get_square_face_img(self, insight_detected_face, img_obj, img_numpy):
 
@@ -1201,6 +1200,20 @@ class FaceExtractor(object):
                 shard_index=shard_index, total_shards=total_shards,
             )
 
+    def _note_reencode_failure(self, face, reason):
+        """Counts a failed re-encode attempt (see reencode_backoff); a face
+        that reaches the cap is listed in this run's ApplicationError."""
+        if reencode_backoff.note_failure(face.id):
+            settings.LOGGER.warning(
+                f"Re-encode: Face {face.id} failed {reencode_backoff.MAX_FAILURES} times "
+                f"({reason}); backing off."
+            )
+            gave_up = getattr(self, '_reencode_gave_up_this_run', None)
+            if gave_up is None:  # called outside a driver run: report it now
+                reencode_backoff.report([(face.id, reason)])
+            else:
+                gave_up.append((face.id, reason))
+
     def _video_faces_queryset(self, shard_index=None, total_shards=None):
         """The video-sourced-faces-missing-LVFace-B queryset, shared by
         _backfill_lvface_video_encodings() (the standalone/test-facing
@@ -1265,6 +1278,7 @@ class FaceExtractor(object):
                 ffprobe_cache[video.id] = None
         probed = ffprobe_cache[video.id]
         if probed is None:
+            self._note_reencode_failure(face, 'ffprobe failed')
             return
         width, height, avg_fps, probed_field_order, rotation, color_transfer, sar_scale_width = probed
         field_order = video.field_order if video.field_order is not None else probed_field_order
@@ -1275,6 +1289,7 @@ class FaceExtractor(object):
             thumb_bytes = face.face_thumbnail.read()
         except Exception as e:
             settings.LOGGER.error(f"Cannot compute LVFace encoding for video Face {face.id}: no thumbnail ({e}).")
+            self._note_reencode_failure(face, 'no thumbnail')
             return
         finally:
             try:
@@ -1283,6 +1298,7 @@ class FaceExtractor(object):
                 pass
         reference_bgr = cv2.imdecode(np.frombuffer(thumb_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
         if reference_bgr is None:
+            self._note_reencode_failure(face, 'thumbnail failed to decode')
             return
 
         try:
@@ -1294,16 +1310,20 @@ class FaceExtractor(object):
             )
         except Exception as e:
             settings.LOGGER.error(f"Cannot compute LVFace encoding for video Face {face.id}: frame extraction failed ({e}).")
+            self._note_reencode_failure(face, 'frame extraction failed')
             return
         if frame is None:
+            self._note_reencode_failure(face, 'no matching frame found')
             return
 
         try:
             embedding = lvface.embed_from_image_array(frame, face.kps, input_is_bgr=True)
         except Exception as e:
             settings.LOGGER.error(f"Cannot compute LVFace encoding for video Face {face.id}: {e}")
+            self._note_reencode_failure(face, 'LVFace failed')
             return
         if embedding is None:
+            self._note_reencode_failure(face, 'LVFace found no usable face')
             return
 
         face.set_embedding('face_encoding_lvface_b', embedding.tolist())
@@ -1416,6 +1436,8 @@ class FaceExtractor(object):
         rec_model = self.app.app.models['recognition']
         processed_count = 0
         skipped_changed = 0
+        skipped_backoff = 0
+        self._reencode_gave_up_this_run = []
         ffprobe_cache = {}
         geometry_outcomes = Counter()
 
@@ -1426,6 +1448,10 @@ class FaceExtractor(object):
                     "stopping -- the next scheduled run will pick up where this left off."
                 )
                 break
+
+            if reencode_backoff.gave_up(face.id):
+                skipped_backoff += 1
+                continue
 
             if face.source_video_file_id is not None:
                 if face.video_geometry_status is None:
@@ -1517,9 +1543,11 @@ class FaceExtractor(object):
                 )
             except Exception as e:
                 settings.LOGGER.error(f"Cannot re-encode Face {face.id}: failed to open image ({e}).")
+                self._note_reencode_failure(face, 'failed to open image')
                 continue
             if img is None or len(img.shape) != 3:
                 settings.LOGGER.error(f"Cannot re-encode Face {face.id}: image failed to decode.")
+                self._note_reencode_failure(face, 'image failed to decode')
                 continue
             processed_count += 1
 
@@ -1556,6 +1584,7 @@ class FaceExtractor(object):
                     bl, bt, br, bb = face.box_left, face.box_top, face.box_right, face.box_bottom
                     if bl is None or br is None or br <= bl or bb <= bt:
                         settings.LOGGER.error(f"Cannot re-encode Face {face.id}: invalid stored box.")
+                        self._note_reencode_failure(face, 'invalid stored box')
                     else:
                         box_w, box_h = br - bl, bb - bt
                         mx = int(box_w * self.reencode_crop_margin_mult)
@@ -1621,6 +1650,8 @@ class FaceExtractor(object):
                 if lv_embedding is not None:
                     face.set_embedding('face_encoding_lvface_b', lv_embedding.tolist())
                     lvface_touched = True
+                else:
+                    self._note_reencode_failure(face, 'LVFace failed')
 
             # Only the fields this job changes -- a plain save() used to
             # write every column back as of the run's start, reverting
@@ -1648,6 +1679,13 @@ class FaceExtractor(object):
             settings.LOGGER.info(
                 f"reencode_missing_faces: skipped {skipped_changed} face(s) that changed mid-run."
             )
+        if skipped_backoff:
+            settings.LOGGER.info(
+                f"reencode_missing_faces: skipped {skipped_backoff} face(s) backing off after "
+                f"repeated failures."
+            )
+        reencode_backoff.report(self._reencode_gave_up_this_run)
+        self._reencode_gave_up_this_run = None
         if geometry_outcomes:
             settings.LOGGER.info(f"reencode_missing_faces: video face checks this run: {dict(geometry_outcomes)}")
         if video_q is not None:
@@ -1745,15 +1783,20 @@ class FaceExtractor(object):
         video_faces = self._video_faces_queryset(shard_index=shard_index, total_shards=total_shards)
 
         ffprobe_cache = {}
+        self._reencode_gave_up_this_run = []
         for face in video_faces:
             if max_runtime_seconds is not None and (time.time() - start_time) >= max_runtime_seconds:
                 settings.LOGGER.debug(
                     f"_backfill_lvface_video_encodings: time budget ({max_runtime_seconds}s) reached, "
                     "stopping -- the next scheduled run will pick up where this left off."
                 )
-                return
+                break
+            if reencode_backoff.gave_up(face.id):
+                continue
             self._reencode_one_video_face(face, ffprobe_cache)
             _trim_malloc_arena()
+        reencode_backoff.report(self._reencode_gave_up_this_run)
+        self._reencode_gave_up_this_run = None
 
         # print(insight_detected_face)
 # def extract_faces(filename: str) -> dict:

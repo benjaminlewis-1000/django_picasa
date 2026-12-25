@@ -412,6 +412,32 @@ def create_video_file(file_path):
     FailedVideoFile.objects.filter(filename=file_path).delete()
 
 
+def _unchanged_duplicate_paths(paths_on_disk):
+    """Paths recorded as content-duplicates whose file is still the same
+    size as the original's, so the scan can leave them alone.
+
+    Without this, every scan treated each known duplicate as a new file
+    (audit S11, 2026-12-19): create_video_file()'s top-of-function guard
+    deleted the record, the next scan hashed the whole file again and
+    re-created it -- about 2,200 videos, a full MD5 each, every two hours.
+
+    A size change means the file at that path was replaced, so it goes
+    through create_video_file() as before (the guard clears the record and
+    the next scan ingests it fresh). A record with no original, or an
+    original whose size isn't known, also goes through, to be re-checked."""
+    unchanged = []
+    rows = DuplicateVideoFile.objects.values_list('filename', 'original__file_size_bytes')
+    for filename, original_size in rows:
+        if original_size is None or filename not in paths_on_disk:
+            continue
+        try:
+            if os.path.getsize(filename) == original_size:
+                unchanged.append(filename)
+        except OSError:
+            pass
+    return unchanged
+
+
 def add_videos_from_root_dir(root_dirs):
     """Walk each directory in root_dirs (a list, not a single path --
     the caller, filepopulator.tasks.load_videos_into_db(), builds this
@@ -469,6 +495,8 @@ def add_videos_from_root_dir(root_dirs):
             if os.path.exists(f.filename) and os.path.getctime(f.filename) == f.file_mod_time
         ]
 
+        unchanged_duplicate_list = _unchanged_duplicate_paths(set(actual_file_list))
+
         # sorted(), not list() -- a plain set's iteration order depends
         # on Python's per-process (randomized by default) string hash
         # seed, so which of two byte-identical files discovered in the
@@ -482,6 +510,7 @@ def add_videos_from_root_dir(root_dirs):
         # one-off scheduling fluke.
         new_files = sorted(
             set(actual_file_list) - set(db_file_list) - set(unchanged_failed_file_list)
+            - set(unchanged_duplicate_list)
         )
         print(f"New video file length is {len(new_files)}")
 
