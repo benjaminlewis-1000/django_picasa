@@ -9,6 +9,7 @@ from django.core.cache import cache
 from django.core.files.base import ContentFile
 from django.core.paginator import Paginator
 from django.db import connections
+from django.db import transaction
 from django.db.models import Case
 from django.db.models import Count
 from django.db.models import IntegerField
@@ -87,10 +88,69 @@ process_video_faces = TaskByName('face_manager.video_face_extraction')
 HIGHLIGHT_PADDING_FACTOR = 1.6
 
 def render_404(request, message):
-    
+
     response = render(request, '404.html', context = {'error': message})
     response.status_code = 404
     return response
+
+
+# --- Shared by bulk_operation and restore (FaceViewSet) ---------------------
+
+def _render_error(request, message, status_code):
+    response = render(request, '404.html', context={'error': message})
+    response.status_code = status_code
+    return response
+
+
+def _bad_request_id(request_id):
+    return request_id is not None and (type(request_id) is not str or not 0 < len(request_id) <= 64)
+
+
+def _faces_outside_user_collections(request, face_ids):
+    """A 403 response if a non-admin asks to act on a face outside their own
+    collections, else None. These actions reach the Face rows themselves
+    (api/bulk_faces.py), not through get_queryset(), so this is checked
+    explicitly. Compared against the faces that exist (a deleted one is
+    reported as not_found by the action, not refused here), counting
+    distinct ids: the visibility filter joins through collections, so a
+    photo in two of the user's collections used to count twice and refuse
+    the whole request (backend AUDIT_FINDINGS M4)."""
+    if visible_collection_ids_for_user(request.user) is None:
+        return None
+    requested = Face.objects.filter(id__in=face_ids)
+    allowed_count = requested.filter(face_visibility_q(request.user)).values('id').distinct().count()
+    if allowed_count != requested.count():
+        return _render_error(request, "One or more of the requested faces is not in a "
+                                      "collection you have access to.", 403)
+    return None
+
+
+# A retry of a request whose reply was lost (the client sends the same
+# request_id) gets the original reply back instead of re-running it -
+# re-running would report "no change" for every face (or, for an undo,
+# "changed since") and lose the reply the client needs. Best-effort: if the
+# cache is down, the request just runs.
+REPLY_CACHE_SECONDS = 600
+
+
+def _cached_reply(kind, request, request_id):
+    if not request_id:
+        return None
+    try:
+        body = cache.get(f'{kind}:{request.user.pk}:{request_id}')
+    except Exception:
+        return None
+    return HttpResponse(body, content_type='application/json') if body is not None else None
+
+
+def _reply_and_remember(kind, request, request_id, result):
+    body = json.dumps(result)
+    if request_id:
+        try:
+            cache.set(f'{kind}:{request.user.pk}:{request_id}', body, REPLY_CACHE_SECONDS)
+        except Exception:
+            pass
+    return HttpResponse(body, content_type='application/json')
 
 # Read-only viewsets below (2026-12-19): none of the real clients (web
 # frontends, PhotoVerify, net_slideshow) ever used the generic create/
@@ -1324,9 +1384,20 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
 
         new_person.save()
 
-        face.associate_person(new_person.id)
+        # Re-read the face under a lock right before assigning it (the
+        # highlight crop above can take a second or two), and record its
+        # review state on either side for the undo bundle.
+        with transaction.atomic():
+            face = Face.objects.select_for_update().get(id=face.id)
+            before = Face.objects.filter(id=face.id).values(*bulk_faces.STATE_FIELDS).get()
+            face.associate_person(new_person.id)
+            after = Face.objects.filter(id=face.id).values(*bulk_faces.STATE_FIELDS).get()
+        entry = bulk_faces.undo_entry(face.id, before, after)
 
-        js = {'success': True, 'new_id': new_person.id, 'new_name': person_name}
+        js = {
+            'success': True, 'new_id': new_person.id, 'new_name': person_name,
+            'undo_token': bulk_faces.make_undo_token(request.user.pk, [entry] if entry else []),
+        }
         return HttpResponse(json.dumps(js), content_type='application/json')
 
     @action(detail=True, methods=['put'])
@@ -1443,7 +1514,7 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
             message = 'Every entry in face_id_list must be an int.'
             return render_404(request, message)
         request_id = payload.get('request_id')
-        if request_id is not None and (type(request_id) is not str or not 0 < len(request_id) <= 64):
+        if _bad_request_id(request_id):
             message = 'request_id, if given, must be a string of 1-64 characters.'
             return render_404(request, message)
 
@@ -1451,65 +1522,73 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
 
         if not Person.objects.filter(id=current_person_id).exists():
             message = f"The 'current_person_id' value does not currently correspond to the ID of a person in the database."
-            response = render(request, '404.html', context = {'error': message})
-            response.status_code = 400
-            return response
+            return _render_error(request, message, 400)
 
-        # This action doesn't go through get_queryset() (it reaches the
-        # target Face rows itself, in api/bulk_faces.py) -- a non-admin
-        # acting on a face outside their own collections has to be caught
-        # explicitly here instead. The face itself must be in-collection;
-        # current_person_id (who it's being assigned to) is deliberately
-        # unrestricted either way -- cross-collection identity assignment
-        # is allowed on purpose. Compared against the faces that exist (a
-        # deleted one is reported as not_found, not refused), counting
-        # distinct ids: the visibility filter joins through collections, so
-        # a photo in two of the user's collections used to count twice and
-        # refuse the whole request (backend AUDIT_FINDINGS M4).
-        visible_ids = visible_collection_ids_for_user(request.user)
-        if visible_ids is not None:
-            requested = Face.objects.filter(id__in=payload['face_id_list'])
-            allowed_count = requested.filter(face_visibility_q(request.user)).values('id').distinct().count()
-            if allowed_count != requested.count():
-                message = (
-                    "One or more of the requested faces is not in a "
-                    "collection you have access to."
-                )
-                response = render(request, '404.html', context={'error': message})
-                response.status_code = 403
-                return response
+        # The faces must be in the user's collections; current_person_id
+        # (who they're being assigned to) is deliberately unrestricted --
+        # cross-collection identity assignment is allowed on purpose.
+        refused = _faces_outside_user_collections(request, payload['face_id_list'])
+        if refused:
+            return refused
 
-        # A retry of a request whose reply was lost (the client sends the
-        # same request_id) gets the original reply back instead of re-running
-        # the action - re-running is harmless, but the second reply would
-        # report "no change" for every face and lose the before-values undo
-        # needs. Best-effort: if the cache is down, the action just runs.
-        cache_key = f'bulk_operation:{request.user.pk}:{request_id}' if request_id else None
-        if cache_key:
-            try:
-                cached_body = cache.get(cache_key)
-            except Exception:
-                cached_body = None
-            if cached_body is not None:
-                return HttpResponse(cached_body, content_type='application/json')
+        cached = _cached_reply('bulk_operation', request, request_id)
+        if cached:
+            return cached
 
         try:
             result = bulk_faces.apply_bulk_operation(
                 payload['operation'], payload['face_id_list'], current_person_id,
+                undo_for_user=request.user.pk,
             )
         except bulk_faces.FacesBusy:
             message = "Some of these faces are being updated by a background job. Try again in a moment."
-            response = render(request, '404.html', context={'error': message})
-            response.status_code = 503
-            return response
+            return _render_error(request, message, 503)
 
-        body = json.dumps(result)
-        if cache_key:
-            try:
-                cache.set(cache_key, body, 600)
-            except Exception:
-                pass
-        return HttpResponse(body, content_type='application/json')
+        return _reply_and_remember('bulk_operation', request, request_id, result)
+
+    @action(detail=False, methods=['patch'])
+    def restore(self, request, pk=None):
+        # Accessible as <root>/api/faces/restore/
+        # Undo or redo face actions (dev_facewire AUDIT.md H1). Body:
+        #   undo_tokens: the undo bundles of one user action, oldest first
+        #     (bulk_operation's and face_to_new_person's undo_token)
+        #   direction: 'undo' or 'redo'
+        #   request_id: optional, as for bulk_operation
+        # Reply: {direction, applied: [{id, before, after}], skipped:
+        # [{id, reason}]} - see api/bulk_faces.py restore_faces().
+        payload = request.data
+        tokens = payload.get('undo_tokens')
+        if (type(tokens) is not list or not 0 < len(tokens) <= bulk_faces.MAX_UNDO_BUNDLES
+                or any(type(t) is not str for t in tokens)):
+            return render_404(request, f'undo_tokens must be a list of 1-{bulk_faces.MAX_UNDO_BUNDLES} strings.')
+        direction = payload.get('direction')
+        if direction not in ('undo', 'redo'):
+            return render_404(request, "direction must be 'undo' or 'redo'.")
+        request_id = payload.get('request_id')
+        if _bad_request_id(request_id):
+            return render_404(request, 'request_id, if given, must be a string of 1-64 characters.')
+
+        try:
+            bundles = [bulk_faces.read_undo_token(t, request.user.pk) for t in tokens]
+        except bulk_faces.UndoRefused as e:
+            return HttpResponse(json.dumps({'error': e.message}), content_type='application/json', status=e.status)
+
+        # Collection access can have changed since the bundle was made.
+        refused = _faces_outside_user_collections(request, bulk_faces.bundle_face_ids(bundles))
+        if refused:
+            return refused
+
+        cached = _cached_reply('face_restore', request, request_id)
+        if cached:
+            return cached
+
+        try:
+            result = bulk_faces.restore_faces(bundles, direction)
+        except bulk_faces.FacesBusy:
+            message = "Some of these faces are being updated by a background job. Try again in a moment."
+            return _render_error(request, message, 503)
+
+        return _reply_and_remember('face_restore', request, request_id, result)
 
 def _set_image_cache_headers(response, image_type=None):
     # Every image KeyedImageView serves is normally immutable for the

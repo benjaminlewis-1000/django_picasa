@@ -145,6 +145,31 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
     the non-admin visibility check counts distinct faces (M4).
   - Only dev_facewire/facewires_frontend call `bulk_operation` (not PhotoVerify or
     net_slideshow). Tests: `api/tests/test_bulk_operation.py`.
+- **Undo/redo of face actions: `PATCH /api/faces/restore/` (2026-12-26, frontend audit H1).**
+  `bulk_operation` and `face_to_new_person` also return `undo_token`: a bundle signed with
+  `django.core.signing` (salt `api.bulk_faces.undo`, compressed, bound to the user, refused
+  after 24 h) holding each changed face's full `STATE_FIELDS` row before the change and the
+  columns the change wrote. The frontend keeps it in the tab's in-memory undo history and sends
+  it back as `{undo_tokens: [...oldest first], direction: 'undo'|'redo', request_id}`.
+  `bulk_faces.restore_faces` locks the faces (same 10 s lock timeout / 503) and restores a face
+  **only if its whole review state is still exactly what the change left (undo) or found
+  (redo)** -- comparing every STATE_FIELDS column, not only the changed ones, so it won't, say,
+  send a face back to Unassigned that PhotoVerify has verified since. Otherwise it's skipped:
+  `changed_since`, `not_found`, or `person_gone` (the state to restore names a deleted person --
+  the FKs move a deleted person's faces to Unassigned, so a bundle can outlive its person). A
+  face already in the target state is applied with no change. Restored values differ face by
+  face, so they're written with one `UPDATE ... FROM (VALUES ...)` per column set (500 rows a
+  statement), not per face. Several bundles in one request (send to a new person = the
+  `face_to_new_person` bundle + the bulk one) apply in one transaction, newest first for undo.
+  Bad/expired bundle -> 400 `{error}`, someone else's -> 403, faces outside a non-admin's
+  collections -> 403 (re-checked at restore time).
+  - This replaced the frontend firing a different action as the "reverse", which damaged
+    faces (send to ignore undone by a hard ignore, confirm by "remove from person") --
+    `api/tests/test_undo_reversals.py` was the proof and now passes; the broader tests are in
+    `api/tests/test_face_undo.py` (no `subTest` there: a subTest failure can't be pickled back
+    from a `--parallel` worker, which crashes the run and leaves the test DB behind).
+  - No migration; no server-side storage. Signing uses `SECRET_KEY`, so rotating it voids
+    any open tab's undo history (harmless - undo just says the bundle isn't valid).
 - **TODO (2026-12-20): wire "confirm these deletions" into the frontend.** The removal-pass
   guard (`filepopulator/removal_guard.py`) holds off on deleting rows when a root is missing/
   empty, when more than half of a root vanishes, or when `REMOVAL_CONFIRM_COUNT` (500)+ files go

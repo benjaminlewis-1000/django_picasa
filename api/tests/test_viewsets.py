@@ -188,6 +188,29 @@ class CollectionAccessControlTests(ApiTestCase):
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertEqual(len(json.loads(resp.content)["applied"]), 2)
 
+    def test_non_admin_undo_only_on_faces_still_in_their_collections(self):
+        def verify_then_token():
+            resp = self.restricted_client.patch("/api/faces/bulk_operation/", {
+                "face_id_list": [self.face_a.id], "operation": "verify_face",
+                "current_person_id": self.shared_person.id,
+            }, format="json")
+            self.assertEqual(resp.status_code, status.HTTP_200_OK)
+            return json.loads(resp.content)["undo_token"]
+
+        def undo(token):
+            return self.restricted_client.patch("/api/faces/restore/", {
+                "undo_tokens": [token], "direction": "undo"}, format="json")
+
+        self.assertEqual(undo(verify_then_token()).status_code, status.HTTP_200_OK)
+        self.face_a.refresh_from_db()
+        self.assertFalse(self.face_a.validated)
+
+        token = verify_then_token()
+        self.image_a.collections.set([self.collection_b])  # access taken away since
+        self.assertEqual(undo(token).status_code, status.HTTP_403_FORBIDDEN)
+        self.face_a.refresh_from_db()
+        self.assertTrue(self.face_a.validated)
+
 
 class CollectionAccessControlSidebarTests(FaceFixtureMixin, TransactionTestCase):
     """PersonListView's per-person counts are farmed out to worker

@@ -22,10 +22,21 @@ action produces (flagged twice, removed twice, a retried request) counts as
 applied with no change.
 
 The reply lists, for each applied face, the columns that changed: before and
-after values. Undo (AUDIT.md H1, a later step) restores "before" only where
-the face still holds "after".
+after values.
+
+Undo and redo (2026-12-26, dev_facewire AUDIT.md H1): the view also returns
+an undo bundle - every changed face's full review state before the action
+and the columns the action changed, signed by the server so the restore
+endpoint only ever writes states this module recorded. The browser tab
+keeps the bundle in its undo history and sends it back. Undo writes the
+"before" values back only on faces whose review state is still exactly
+what the action left; redo is the same the other way round. A face that's
+changed since in any review column - not only the ones the action changed
+- is left alone and reported as skipped, so undo can't, say, send a face
+back to Unassigned that the phone app has verified in the meantime.
 """
 from django.conf import settings
+from django.core import signing
 from django.db import transaction, connection
 from django.db.models import F
 from django.db.models.expressions import RawSQL
@@ -57,6 +68,41 @@ LOCK_TIMEOUT = '10s'
 
 class FacesBusy(Exception):
     """Another process held a lock on one of the faces past LOCK_TIMEOUT."""
+
+
+class UndoRefused(Exception):
+    """An undo bundle that's expired, been altered, or belongs to someone
+    else. `status` is the HTTP status the view replies with."""
+
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def _locked_rows(face_ids):
+    """Lock these faces for the rest of the current transaction and return
+    {id: {column: value}} for STATE_FIELDS. Locks in id order, so two
+    requests over overlapping faces can't deadlock each other. Must be
+    called inside transaction.atomic(); a lock held elsewhere past
+    LOCK_TIMEOUT raises OperationalError (mapped to FacesBusy by
+    _busy_as_faces_busy)."""
+    with connection.cursor() as cursor:
+        cursor.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
+    return {
+        r.pop('id'): r for r in
+        Face.objects.select_for_update()
+        .filter(id__in=face_ids).order_by('id')
+        .values('id', *STATE_FIELDS)
+    }
+
+
+def _busy_as_faces_busy(e):
+    # lock_timeout expiring (SQLSTATE 55P03, lock_not_available) is the one
+    # OperationalError expected while locking faces.
+    if getattr(e.__cause__, 'pgcode', None) == '55P03':
+        raise FacesBusy() from e
+    raise e
 
 
 class Sentinels:
@@ -202,10 +248,12 @@ def _freeze(change):
     return tuple(sorted(change.items()))
 
 
-def apply_bulk_operation(operation, face_ids, person_id):
+def apply_bulk_operation(operation, face_ids, person_id, undo_for_user=None):
     """Run one bulk action and return the reply body (a dict).
 
     face_ids: ints, in the order the client sent them (duplicates ignored).
+    undo_for_user: a user pk - when given, the reply also carries
+    'undo_token', that user's undo bundle (None if no face changed).
     Raises FacesBusy if a face stayed locked past LOCK_TIMEOUT; nothing is
     written in that case.
     """
@@ -214,19 +262,10 @@ def apply_bulk_operation(operation, face_ids, person_id):
     ordered_ids = list(dict.fromkeys(face_ids))
     s = Sentinels()
 
-    applied, skipped = [], []
+    applied, skipped, undo_entries = [], [], []
     try:
         with transaction.atomic():
-            with connection.cursor() as cursor:
-                cursor.execute(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")
-            # Lock in id order, so two bulk requests over overlapping faces
-            # can't deadlock each other.
-            rows = {
-                r['id']: r for r in
-                Face.objects.select_for_update()
-                .filter(id__in=ordered_ids).order_by('id')
-                .values('id', *STATE_FIELDS)
-            }
+            rows = _locked_rows(ordered_ids)
 
             groups = {}
             for face_id in ordered_ids:
@@ -251,16 +290,185 @@ def apply_bulk_operation(operation, face_ids, person_id):
                 applied.append({'id': face_id, 'before': before, 'after': after})
                 if change:
                     groups.setdefault(_freeze(change), []).append(face_id)
+                    undo_entries.append([face_id, row, after])
 
             for frozen, ids in groups.items():
                 Face.objects.filter(id__in=ids).update(
                     **{column: _sql_value(column, ch) for column, ch in frozen}
                 )
     except OperationalError as e:
-        # lock_timeout expiring (SQLSTATE 55P03, lock_not_available) is the
-        # one OperationalError expected here.
-        if getattr(e.__cause__, 'pgcode', None) == '55P03':
-            raise FacesBusy() from e
-        raise
+        _busy_as_faces_busy(e)
 
-    return {'operation': operation, 'applied': applied, 'skipped': skipped}
+    result = {'operation': operation, 'applied': applied, 'skipped': skipped}
+    if undo_for_user is not None:
+        result['undo_token'] = make_undo_token(undo_for_user, undo_entries)
+    return result
+
+
+# --- Undo / redo ------------------------------------------------------------
+
+UNDO_SALT = 'api.bulk_faces.undo'
+# A backstop: the browser's undo history is in-memory, at most 20 entries,
+# and gone on reload, so a bundle is normally used within minutes.
+UNDO_MAX_AGE = 24 * 60 * 60  # seconds
+UNDO_VERSION = 1
+MAX_UNDO_BUNDLES = 10  # per restore request
+
+# Columns holding a person id - restoring one needs that person to still
+# exist (faces of a deleted person are moved to Unassigned by the foreign
+# key, so a bundle can name a person who's gone).
+PERSON_COLUMNS = ['declared_name_id'] + POSS
+
+
+def make_undo_token(user_pk, entries):
+    """Sign an undo bundle for user_pk. entries: [face_id, full_before,
+    changed_after] per changed face - full_before is the face's whole
+    STATE_FIELDS row before the change, changed_after the columns the change
+    wrote. Returns None when there's nothing to undo."""
+    if not entries:
+        return None
+    return signing.dumps(
+        {'v': UNDO_VERSION, 'user': user_pk, 'faces': entries},
+        salt=UNDO_SALT, compress=True,
+    )
+
+
+def undo_entry(face_id, before_row, after_row):
+    """The bundle entry for one face, from its full STATE_FIELDS rows before
+    and after a change - or None if nothing changed."""
+    changed = {c: after_row[c] for c in STATE_FIELDS if after_row[c] != before_row[c]}
+    if not changed:
+        return None
+    return [face_id, {c: before_row[c] for c in STATE_FIELDS}, changed]
+
+
+def read_undo_token(token, user_pk):
+    """The entries of a bundle made by make_undo_token for this user.
+    Raises UndoRefused if it's expired, altered, or someone else's."""
+    try:
+        data = signing.loads(token, salt=UNDO_SALT, max_age=UNDO_MAX_AGE)
+    except signing.SignatureExpired:
+        raise UndoRefused('That action is more than a day old, so it can no longer be undone.')
+    except signing.BadSignature:
+        raise UndoRefused("The undo information for that action isn't valid.")
+    if not isinstance(data, dict) or data.get('v') != UNDO_VERSION:
+        raise UndoRefused("The undo information for that action isn't valid.")
+    if data.get('user') != user_pk:
+        raise UndoRefused('That action was made by someone else.', status=403)
+    return data['faces']
+
+
+def bundle_face_ids(bundles):
+    return list(dict.fromkeys(entry[0] for entry in (e for b in bundles for e in b)))
+
+
+def restore_faces(bundles, direction):
+    """Undo (direction 'undo') or redo ('redo') the changes in these bundles,
+    given in the order they were made. Undo walks them newest first.
+
+    A face is restored only if its whole review state (STATE_FIELDS) is
+    exactly what the change left (undo) or what it found (redo). Otherwise
+    it's skipped: 'changed_since', 'not_found' (deleted), or 'person_gone'
+    (the state to restore names a person who's since been deleted). A face
+    already in the state being restored counts as applied with no change.
+
+    Returns {'direction', 'applied': [{id, before, after}], 'skipped':
+    [{id, reason}]}, before/after holding the columns this restore changed.
+    Raises FacesBusy, writing nothing, if a face stayed locked past
+    LOCK_TIMEOUT.
+    """
+    if direction not in ('undo', 'redo'):
+        raise ValueError(f'unknown direction {direction!r}')
+    ordered = list(reversed(bundles)) if direction == 'undo' else list(bundles)
+    state_fields = set(STATE_FIELDS)
+
+    applied, skipped = [], []
+    try:
+        with transaction.atomic():
+            rows = _locked_rows(bundle_face_ids(bundles))
+
+            # Which people named by the states to restore still exist - one
+            # query for the whole request.
+            wanted_people = set()
+            for bundle in ordered:
+                for _, full_before, changed_after in bundle:
+                    source = full_before if direction == 'undo' else changed_after
+                    wanted_people.update(source[c] for c in PERSON_COLUMNS
+                                         if c in changed_after and source[c] is not None)
+            existing_people = set(Person.objects.filter(id__in=wanted_people).values_list('id', flat=True))
+
+            pending = {}  # face id -> {column: value} to write
+            for bundle in ordered:
+                for face_id, full_before, changed_after in bundle:
+                    if not set(changed_after) <= state_fields:
+                        raise ValueError(f'unexpected column in undo bundle for face {face_id}')
+                    # Compare on the columns both the bundle and this
+                    # version of the code know about.
+                    columns = [c for c in STATE_FIELDS if c in full_before]
+                    full_after = {**full_before, **changed_after}
+                    expect, target = (full_after, full_before) if direction == 'undo' else (full_before, full_after)
+                    row = rows.get(face_id)
+                    if row is None:
+                        skipped.append({'id': face_id, 'reason': 'not_found'})
+                        continue
+                    if all(row[c] == target[c] for c in columns):
+                        applied.append({'id': face_id, 'before': {}, 'after': {}})
+                        continue
+                    if any(row[c] != expect[c] for c in columns):
+                        skipped.append({'id': face_id, 'reason': 'changed_since'})
+                        continue
+                    if any(target[c] is not None and target[c] not in existing_people
+                           for c in PERSON_COLUMNS if c in changed_after):
+                        skipped.append({'id': face_id, 'reason': 'person_gone'})
+                        continue
+                    writes = {c: target[c] for c in changed_after}
+                    applied.append({
+                        'id': face_id,
+                        'before': {c: row[c] for c in writes},
+                        'after': writes,
+                    })
+                    # A later bundle in this request sees the face as
+                    # restored by this one.
+                    row.update(writes)
+                    pending.setdefault(face_id, {}).update(writes)
+
+            _write_rows(pending)
+    except OperationalError as e:
+        _busy_as_faces_busy(e)
+
+    return {'direction': direction, 'applied': applied, 'skipped': skipped}
+
+
+def _write_rows(pending):
+    """Write per-face column values ({face_id: {column: value}}) with one
+    UPDATE ... FROM (VALUES ...) per set of columns, per chunk - unlike the
+    bulk actions, restored values differ face by face (suggestion weights,
+    cluster groups), so grouping identical changes wouldn't batch them."""
+    by_columns = {}
+    for face_id, values in pending.items():
+        by_columns.setdefault(tuple(sorted(values)), []).append((face_id, values))
+
+    fields = {f.attname: f for f in Face._meta.concrete_fields}
+    qn = connection.ops.quote_name
+    table = qn(Face._meta.db_table)
+    pk = Face._meta.pk
+    id_type = pk.rel_db_type(connection)
+
+    with connection.cursor() as cursor:
+        for columns, items in by_columns.items():
+            casts = [f'%s::{id_type}'] + [f'%s::{fields[c].db_type(connection)}' for c in columns]
+            row_sql = '(' + ', '.join(casts) + ')'
+            names = ', '.join(qn(fields[c].column) for c in columns)
+            assignments = ', '.join(f'{qn(fields[c].column)} = v.{qn(fields[c].column)}' for c in columns)
+            for start in range(0, len(items), 500):
+                chunk = items[start:start + 500]
+                params = []
+                for face_id, values in chunk:
+                    params.append(face_id)
+                    params.extend(values[c] for c in columns)
+                cursor.execute(
+                    f'UPDATE {table} AS f SET {assignments} '
+                    f'FROM (VALUES {", ".join([row_sql] * len(chunk))}) AS v(id, {names}) '
+                    f'WHERE f.{qn(pk.column)} = v.id',
+                    params,
+                )
