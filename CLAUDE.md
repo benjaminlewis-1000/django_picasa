@@ -122,6 +122,29 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
   `add_videos_from_root_dir()` now skips a `DuplicateVideoFile` path whose file is still the
   original's size (a size change still goes through `create_video_file()` as a replacement).
   It used to re-hash all ~2,200 of them (a full MD5 each) every two hours.
+- **Bulk face actions run inside the request (2026-12-25, frontend audit B2).**
+  `PATCH /api/faces/bulk_operation/` used to put the job on an in-process queue for a daemon
+  thread (`bulk_thread`/`background_bulk_processor`, now removed) and reply
+  `{job_submitted: true}` at once: errors were swallowed, a gunicorn reload lost queued jobs,
+  and an undo could reach the DB before the action it undid. Now `api/bulk_faces.py` does it in
+  one transaction before replying: lock the rows (`SET LOCAL lock_timeout '10s'`, else 503),
+  plan each face with the old per-face rules, write with plain UPDATEs grouped by identical
+  change (only changed columns; no `Face.save()`), and reply
+  `{operation, applied: [{id, before, after}], skipped: [{id, reason}]}` -- before/after hold
+  only the columns that changed, for undo (H1, next). A face already in the action's end state
+  is applied with no change; one the action doesn't fit (changed since the page loaded it, or
+  deleted) is skipped. Optional `request_id`: a retry with the same id gets the cached reply
+  (Redis, 10 min). About 0.1-0.25 s per 1,000 faces on prod (was ~13 ms per face).
+  - Checked against the old code on 5,800 real prod faces (rolled back): identical except 16
+    faces suggesting the same person in two slots -- declining now removes both (the old code
+    removed one, so the face stayed in that person's queue). **2,129 prod faces have a person
+    suggested twice** -- a classifier-side bug, not yet looked at.
+  - Same change: `face_to_new_person`/`set_as_person_thumbnail` work on video faces (crop the
+    face's video frame, or its own thumbnail if the video can't be read; AUDIT_FINDINGS M12);
+    `face_to_new_person` refuses a blank, over-long or already-taken name (400 with `error`);
+    the non-admin visibility check counts distinct faces (M4).
+  - Only dev_facewire/facewires_frontend call `bulk_operation` (not PhotoVerify or
+    net_slideshow). Tests: `api/tests/test_bulk_operation.py`.
 - **TODO (2026-12-20): wire "confirm these deletions" into the frontend.** The removal-pass
   guard (`filepopulator/removal_guard.py`) holds off on deleting rows when a root is missing/
   empty, when more than half of a root vanishes, or when `REMOVAL_CONFIRM_COUNT` (500)+ files go
@@ -3232,7 +3255,7 @@ active production issue, not just cleanup — worth prioritizing the deploy once
   (`face_manager.E001`), so this closes the last gap where changing that constant wouldn't have
   been enough on its own. Full fast suite: 320/320 passing (no test changes needed -- existing
   coverage already exercises both methods' behavior, which is unchanged).
-- **Fixed (2026-08-25): the non-daemon background thread in `api/views.py`** (`work_thread` /
+- **Fixed (2026-08-25; thread removed entirely 2026-12-25, see `api/bulk_faces.py`): the non-daemon background thread in `api/views.py`** (`work_thread` /
   `background_bulk_processor`) — turned out not to be just a local testing annoyance ("looks
   hung, isn't"). In CI, with no `--keepdb` and no one around to manually `kill` the leftover
   process, this actually broke the run: the thread's held-open DB connection made the test
@@ -4645,7 +4668,8 @@ assumed from reading code alone:
    failure is.
 
 **Both fixed the same session, per the user's follow-up request to actually work on them.**
-Fix #1: `work_thread` is no longer started as an import-time side effect -- `api/views.py` now
+(Superseded 2026-12-25: the queue and its thread are gone -- bulk actions run inside the request,
+`api/bulk_faces.py`.) Fix #1: `work_thread` is no longer started as an import-time side effect -- `api/views.py` now
 lazily starts it (`_ensure_background_worker_started()`, guarded by a lock, checks
 `work_thread is None or not work_thread.is_alive()`) at the one real enqueue point
 (`bulk_operation`'s `background_queue.put(payload)`), so no DB connection is ever held open across

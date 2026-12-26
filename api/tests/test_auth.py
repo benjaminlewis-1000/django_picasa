@@ -45,23 +45,25 @@ class LazySentinelPersonTests(ApiTestCase):
     run. That crashed the entire app on any DB without those rows
     already present, which is every fresh install and every CI run (only
     production avoided it, because someone seeded them by hand once).
-    Now they're SimpleLazyObject-wrapped so the query is deferred to
-    first actual use."""
+    They were then SimpleLazyObject-wrapped; since 2026-12-25 the only
+    user (bulk actions, api/bulk_faces.py) looks them up per request
+    instead, and the module-level objects are gone."""
 
-    def test_sentinel_people_are_lazy_not_eagerly_queried(self):
-        import api.views as api_views
-        self.assertIsInstance(api_views.soft_ignore_person, SimpleLazyObject)
-        self.assertIsInstance(api_views.hard_ignore_person, SimpleLazyObject)
-        self.assertIsInstance(api_views.blank_person, SimpleLazyObject)
+    def test_importing_bulk_faces_runs_no_queries(self):
+        import importlib
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        import api.bulk_faces
+        with CaptureQueriesContext(connection) as queries:
+            importlib.reload(api.bulk_faces)
+        self.assertEqual(len(queries.captured_queries), 0)
 
-    def test_sentinel_people_resolve_correctly_on_first_access(self):
-        import api.views as api_views
-        ignore = Person.objects.get(person_name=".ignore")
-        realignore = Person.objects.get(person_name=".realignore")
-        blank = Person.objects.get(person_name=settings.BLANK_FACE_NAME)
-        self.assertEqual(api_views.soft_ignore_person.id, ignore.id)
-        self.assertEqual(api_views.hard_ignore_person.id, realignore.id)
-        self.assertEqual(api_views.blank_person.id, blank.id)
+    def test_sentinel_people_resolve_correctly(self):
+        from api.bulk_faces import Sentinels
+        s = Sentinels()
+        self.assertEqual(s.ignore, Person.objects.get(person_name=".ignore").id)
+        self.assertEqual(s.realignore, Person.objects.get(person_name=".realignore").id)
+        self.assertEqual(s.blank, Person.objects.get(person_name=settings.BLANK_FACE_NAME).id)
 
 
 class AuthenticationTests(ApiTestCase):

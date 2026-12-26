@@ -170,6 +170,24 @@ class CollectionAccessControlTests(ApiTestCase):
         )
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
 
+    def test_non_admin_bulk_operation_on_photo_in_two_of_their_collections(self):
+        # Backend AUDIT_FINDINGS M4: the visibility count joined through
+        # collections without distinct, so a photo in two of the user's
+        # collections counted twice and the whole request was refused.
+        self.collection_b.users.add(self.non_admin)
+        self.image_a.collections.set([self.collection_a, self.collection_b])
+        resp = self.restricted_client.patch(
+            "/api/faces/bulk_operation/",
+            {
+                "face_id_list": [self.face_a.id, self.face_b.id],
+                "operation": "verify_face",
+                "current_person_id": self.shared_person.id,
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(json.loads(resp.content)["applied"]), 2)
+
 
 class CollectionAccessControlSidebarTests(FaceFixtureMixin, TransactionTestCase):
     """PersonListView's per-person counts are farmed out to worker
@@ -639,9 +657,10 @@ class FaceViewSetTests(ApiTestCase):
         self.assertNotEqual(person.highlight_img.path, old_highlight_path)
 
     def test_reject_association_model_method_still_works_directly(self):
-        # Face.reject_association() is still live -- bulk_thread()'s
-        # close_assigned branch calls it to decline a possible-match
-        # candidate. Only the api/views.py HTTP wrapper around it
+        # Face.reject_association() is still live -- the PhotoVerify/mobile
+        # paths call it, and api/bulk_faces.py's close_assigned reproduces
+        # its slot shift (test_bulk_operation.py checks the two agree).
+        # Only the api/views.py HTTP wrapper around it
         # (reject_association_app_api) was removed as dead code; see
         # test_reject_association_app_api_endpoint_was_removed below.
         possible = Person.objects.create(person_name="Possible Match")
@@ -693,24 +712,24 @@ class FaceViewSetTests(ApiTestCase):
             format="json",
         )
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertTrue(json.loads(resp.content)["job_submitted"])
+        # Applied inside the request (api/bulk_faces.py), not queued.
+        body = json.loads(resp.content)
+        self.assertEqual([a["id"] for a in body["applied"]], [self.face.id])
+        self.face.refresh_from_db()
+        self.assertTrue(self.face.validated)
+
+    def _bulk(self, operation, face_ids, person_id):
+        resp = self.client.patch("/api/faces/bulk_operation/", {
+            "face_id_list": face_ids, "operation": operation, "current_person_id": person_id,
+        }, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        return json.loads(resp.content)
 
     def test_bulk_close_assigned_on_declared_face_clears_name_tag(self):
         # "Remove from person" / undo-of-confirm case: current_person_id is
         # the face's actual declared_name, not a poss_identN candidate.
-        # bulk_operation only enqueues onto a background thread/queue (see
-        # test_bulk_operation_accepts_well_formed_payload above, which only
-        # checks the enqueue response) - call bulk_thread() directly here so
-        # this test doesn't depend on that background thread's timing or
-        # its own DB connection/transaction visibility.
-        from api.views import bulk_thread
-
         current_person_id = self.face.declared_name_id
-        bulk_thread({
-            "face_id_list": [self.face.id],
-            "operation": "close_assigned",
-            "current_person_id": current_person_id,
-        })
+        self._bulk("close_assigned", [self.face.id], current_person_id)
         self.face.refresh_from_db()
         self.assertEqual(self.face.declared_name.person_name, settings.BLANK_FACE_NAME)
         # Regression: "Remove from person" used to leave no record that
@@ -723,8 +742,6 @@ class FaceViewSetTests(ApiTestCase):
         # Declining a proposed candidate - reject_association()'s original,
         # still-correct behavior - must keep working once close_assigned
         # also handles the declared-face case above.
-        from api.views import bulk_thread
-
         possible = Person.objects.create(person_name="Possible Match")
         possible.highlight_img.save("poss.jpg", ContentFile(_tiny_jpeg_bytes()), save=True)
         self.face.poss_ident1 = possible
@@ -732,11 +749,7 @@ class FaceViewSetTests(ApiTestCase):
         self.face.save()
         original_declared_id = self.face.declared_name_id
 
-        bulk_thread({
-            "face_id_list": [self.face.id],
-            "operation": "close_assigned",
-            "current_person_id": possible.id,
-        })
+        self._bulk("close_assigned", [self.face.id], possible.id)
         self.face.refresh_from_db()
         self.assertIsNone(self.face.poss_ident1_id)
         self.assertIn(possible.id, self.face.rejected_fields)
@@ -744,8 +757,9 @@ class FaceViewSetTests(ApiTestCase):
         # actual name tag.
         self.assertEqual(self.face.declared_name_id, original_declared_id)
 
-    def test_bulk_thread_skips_unknown_face_id_without_crashing(self):
-        # Regression test for a fixed bug: bulk_thread()'s
+    def test_bulk_skips_unknown_face_id_without_crashing(self):
+        # Regression test for a fixed bug in the old per-face bulk_thread():
+        # its
         # `except: print(...)` around the Face.objects.get() lookup had no
         # `continue`, so execution fell through to the operation branches
         # with `face` either unbound (raising UnboundLocalError on the
@@ -755,20 +769,15 @@ class FaceViewSetTests(ApiTestCase):
         # except, so a stale/bad id in the list silently broke the whole
         # batch. A bad id followed by a real one should skip the bad one
         # and still process the real one correctly.
-        from api.views import bulk_thread
-
         current_person_id = self.face.declared_name_id
-        bulk_thread({
-            "face_id_list": [999999, self.face.id],
-            "operation": "close_assigned",
-            "current_person_id": current_person_id,
-        })
+        body = self._bulk("close_assigned", [999999, self.face.id], current_person_id)
+        self.assertEqual(body["skipped"], [{"id": 999999, "reason": "not_found"}])
         self.face.refresh_from_db()
         self.assertEqual(self.face.declared_name.person_name, settings.BLANK_FACE_NAME)
 
     def test_reject_association_app_api_endpoint_was_removed(self):
         # reject_association_app_api() had the same unguarded-assert bug
-        # as bulk_thread()'s close_assigned (asserts unassociate_id is a
+        # as the old bulk_thread()'s close_assigned (asserts unassociate_id is a
         # poss_identN candidate, raising an unhandled AssertionError if
         # it's actually the declared_name instead) -- but unlike
         # close_assigned, nothing in either frontend repo this project
@@ -777,7 +786,7 @@ class FaceViewSetTests(ApiTestCase):
         # per the user's call, as dead code. This just documents that the
         # route is gone -- a future re-add attempt should route through
         # Face.reject_association()/associate_person() the same way
-        # bulk_thread()'s close_assigned does, not call
+        # api/bulk_faces.py's close_assigned does, not call
         # reject_association() unconditionally.
         resp = self.client.patch(
             f"/api/faces/{self.face.id}/reject_association_app_api/",

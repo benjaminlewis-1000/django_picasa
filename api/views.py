@@ -46,6 +46,7 @@ from common.task_by_name import TaskByName
 from time import sleep
 import api.serializers as api_ser
 from api.models import FrontendSetting, ScheduleRule, SlideshowConfig, resolve_active_slideshow_config
+from api import bulk_faces
 from queue import Queue
 import base64
 import common
@@ -76,8 +77,6 @@ from filters.mixins import (
 )
 
 
-background_queue = Queue()
-
 # By name, not imported from face_manager.tasks: importing that module loads
 # the ML stack into every web worker (see common/task_by_name.py).
 process_video_faces = TaskByName('face_manager.video_face_extraction')
@@ -86,181 +85,6 @@ process_video_faces = TaskByName('face_manager.video_face_extraction')
 # generating a person's highlight image (FaceViewSet.highlight_from_face).
 # 1.0 = crop tight to the face, 1.5 = 50% more space on each side.
 HIGHLIGHT_PADDING_FACTOR = 1.6
-
-# Lazy rather than a plain module-level query: this module gets imported at
-# Django startup (URL resolution, system checks) well before any request --
-# and before any test's setUp has had a chance to seed these sentinel Person
-# rows. An eager query here crashed the entire app on any DB that doesn't
-# already have '.ignore'/'.realignore'/BLANK_FACE_NAME rows -- which includes
-# every fresh install and every CI run (production only avoided this because
-# someone seeded them by hand once). SimpleLazyObject defers the query to
-# first actual attribute access, by which point the DB is guaranteed to be
-# ready. See CLAUDE.md's "Bootstrapping a fresh DB from scratch" note --
-# this stops the crash but doesn't auto-create the rows themselves, which is
-# a separate gap.
-soft_ignore_person = SimpleLazyObject(lambda: Person.objects.filter(person_name='.ignore')[0])
-hard_ignore_person = SimpleLazyObject(lambda: Person.objects.filter(person_name='.realignore')[0])
-blank_person = SimpleLazyObject(lambda: Person.objects.filter(person_name=settings.BLANK_FACE_NAME)[0])
-
-def bulk_thread(dataframe: dict):
-    # print("Got a data load of ", dataframe)
-
-    assert 'face_id_list' in dataframe.keys()
-    assert 'operation' in dataframe.keys()
-    assert 'current_person_id' in dataframe.keys()
-
-    face_id_list = dataframe['face_id_list']
-    operation = dataframe['operation']
-    current_person_id = dataframe['current_person_id']
-
-    assert type(face_id_list) is list
-    assert type(current_person_id) is int
-    assert operation in ['close_unassigned', 'close_ignored', 'close_assigned', 'confirm_proposed', 'verify_face', 'flag_for_review']
-
-    for face_id in face_id_list:
-        assert type(face_id) is int
-        try:
-            face = Face.objects.get(id=face_id)
-        except Face.DoesNotExist:
-            # Missing `continue` used to let execution fall through to the
-            # operation branches below with `face` either unbound (first
-            # iteration) or still holding the *previous* iteration's Face
-            # (later iterations) -- silently operating on the wrong face,
-            # or raising UnboundLocalError, either way swallowed by
-            # background_bulk_processor()'s blanket except.
-            print(f"Face not found for ID {face_id}")
-            continue
-
-        if operation == 'close_unassigned':
-            # Previously /api/face_id/ignore_face with {ignore_type: 'soft'}
-            # Set it to the soft ignore person, '.ignore'
-            face.associate_person(soft_ignore_person.id)
-        elif operation == 'close_ignored':
-            # Previously /api/face_id/ignore_face with {ignore_type: 'hard'}
-            # Set to the hard ignore person, '.realignore', but only
-            # if they have previously been set to '.ignore'
-            if face.declared_name == soft_ignore_person \
-                or face.declared_name == hard_ignore_person \
-                or face.poss_ident1 == soft_ignore_person:
-                face.associate_person(hard_ignore_person.id)
-            else:
-                print("Person currently assigned is not .ignore or .realignore.")
-        elif operation == 'close_assigned':
-            # Previously /api/face_id/reject_association with {unassociate_id: current_person_id}
-            #
-            # reject_association() only knows how to cross a candidate off
-            # the face's poss_identN "possible match" list - it asserts
-            # current_person_id is one of those candidates, which is only
-            # true when this is declining a proposed match. "Remove from
-            # person" (and undoing a confirm) fire this operation on faces
-            # that are already DECLARED to current_person_id instead -
-            # never in poss_identN - so that assert used to raise every
-            # time, get silently swallowed by background_bulk_processor's
-            # except below, and the face never actually moved. Route based
-            # on which of the two cases this actually is.
-            possible_ids = [pid for pid in (
-                face.poss_ident1_id, face.poss_ident2_id, face.poss_ident3_id,
-                face.poss_ident4_id, face.poss_ident5_id,
-            ) if pid is not None]
-            if current_person_id in possible_ids:
-                # Declining a proposed candidate match - original behavior.
-                face.reject_association(current_person_id)
-            elif face.declared_name_id == current_person_id:
-                # Actually declared to this person - peel off the declared
-                # name tag itself, same mechanism close_unassigned uses to
-                # reassign a face to '.ignore'. Record the former person as
-                # rejected first - associate_person() doesn't touch
-                # rejected_fields on its own, and without this,
-                # classify_unassigned() would be free to immediately
-                # re-propose the exact assignment a human just removed
-                # (e.g. re-suggesting '.ignore' right after "Remove from
-                # person" took a face out of it).
-                face.add_to_rejected_fields(current_person_id)
-                face.associate_person(blank_person.id)
-            else:
-                print(f"close_assigned: face {face.id} is neither declared to nor "
-                      f"has a possible match for person {current_person_id} - no-op.")
-        elif operation == 'confirm_proposed':
-            # Update the face object fields accordingly
-            face.associate_person(current_person_id)
-        elif operation == 'verify_face':
-            face.verify_person_in_image()
-        elif operation == 'flag_for_review':
-            # Frontend's ".ignore" gallery X button, for a still-proposed
-            # (undeclared) candidate specifically (gallery.jsx/lazyImg.jsx,
-            # 2026-09-16 per the user's own request) - same mechanism the
-            # mobile app's ignore-review flow already uses
-            # (mobile_views.py's BulkConfirmIgnore) to mean "looked at,
-            # might actually be someone" rather than an outright reject.
-            # Doesn't touch poss_ident1/declared_name at all - the face
-            # stays exactly the candidate it already was, just moved into
-            # the "Flagged for review" sub-queue (PersonParamView's
-            # `flagged` param) instead of the main .ignore queue.
-            if face.poss_ident1_id == soft_ignore_person.id and not face.mobile_review_hidden:
-                face.mobile_review_hidden = True
-                face.save(update_fields=['mobile_review_hidden'])
-            else:
-                print(f"flag_for_review: face {face.id} is not a still-proposed "
-                      f".ignore candidate (or is already flagged) - no-op.")
-
-def background_bulk_processor():
-    print("Background processor initiating")
-    while True:
-        if background_queue.empty():
-            # Close any DB connection this thread opened while handling the
-            # last item -- Django only auto-closes connections at the end
-            # of a normal request/response cycle, which this loop never
-            # participates in. Left open, it holds a connection to
-            # whatever database is active (including a test run's
-            # test_picasa) indefinitely, which made `manage.py test`'s own
-            # teardown fail with "database is being accessed by other
-            # users" even after the thread itself stopped blocking process
-            # exit (see the daemon=True note below).
-            connections.close_all()
-            time.sleep(1)
-        else:
-            try:
-                data = background_queue.get()
-                assert type(data) is dict
-                # print("Got an item", data)
-                bulk_thread(data)
-            except Exception as e:
-                print(f"Error: {e} in background_bulk_processor, which is called by /api/faces/bulk_operation")
-
-
-    
-# daemon=True: this loop is meant to run forever in the background, never
-# to keep the interpreter alive on its own. A non-daemon thread here used
-# to block manage.py test/CI's process exit indefinitely after tests
-# finished -- Python won't exit while a non-daemon thread is alive, and
-# this thread's held-open DB connection also made the test runner's
-# post-run `DROP DATABASE test_picasa` fail with "being accessed by other
-# users". See CLAUDE.md's "Testing gotcha" note.
-#
-# Lazily started (NOT as an import-time side effect) -- added 2026-09-18
-# after this being an import-time side effect was found to be one of two
-# real blockers for `manage.py test --parallel`: Django's --parallel
-# forks worker processes AFTER Django/apps are already set up in the
-# parent, and POSIX fork() semantics mean only the calling thread
-# survives in each child while any DB connection this thread was
-# holding gets duplicated (same underlying socket) across parent and
-# every fork -- whichever side closes/reuses it first breaks the rest
-# (InterfaceError: connection already closed), on essentially whichever
-# tests happen to run in that window. Starting the thread lazily, on
-# first real use inside an already-fully-forked worker process (or in
-# a normal non-parallel run), means no connection is ever open across a
-# fork boundary in the first place. See CLAUDE.md's "parallel test
-# blockers" investigation for the full diagnosis.
-work_thread = None
-_work_thread_lock = threading.Lock()
-
-
-def _ensure_background_worker_started():
-    global work_thread
-    with _work_thread_lock:
-        if work_thread is None or not work_thread.is_alive():
-            work_thread = threading.Thread(target=background_bulk_processor, daemon=True)
-            work_thread.start()
 
 def render_404(request, message):
     
@@ -1242,6 +1066,12 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
         # highlight given the face borders, and resizes. Returns
         # the face as a ContentFile, which is used in the 
         # save method for the person.highlight_image
+        #
+        # A video face has no source_image_file (that used to 500 here,
+        # backend AUDIT_FINDINGS M12): crop from the face's own video frame
+        # instead (_extract_video_face_frame, the same frame face_source
+        # serves, ~1-2s), or, if the video can't be read, use the face's
+        # own thumbnail enlarged.
 
         # Get the borders
         r_left = face.box_left
@@ -1267,13 +1097,23 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
         r_top = tb_cent - extent
         r_bot = tb_cent + extent
 
-        # Extract the source file, oriented.
-        source_file = face.source_image_file.filename
-        pixel_hash = face.source_image_file.pixel_hash
-        image = common.open_img_oriented(
-            source_file, as_numpy=False,
-            extra_rotation_degrees=face.source_image_file.confirmed_rotation_override_degrees,
-        )
+        if face.source_video_file_id is not None:
+            video = face.source_video_file
+            source_key = video.content_hash or f'video{video.id}'
+            image = _extract_video_face_frame(face)
+            if image is None:
+                with Image.open(face.face_thumbnail.path) as thumb:
+                    image = thumb.convert('RGB')
+                # The thumbnail is already the face crop.
+                r_left, r_top, r_right, r_bot = 0, 0, image.size[0], image.size[1]
+        else:
+            # Extract the source file, oriented.
+            source_file = face.source_image_file.filename
+            source_key = face.source_image_file.pixel_hash
+            image = common.open_img_oriented(
+                source_file, as_numpy=False,
+                extra_rotation_degrees=face.source_image_file.confirmed_rotation_override_degrees,
+            )
 
         # Clamp the padded box to the source image's bounds - a face
         # near an edge would otherwise crop out of range.
@@ -1295,7 +1135,10 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
         # Save thumbnail to in-memory file as BytesIO
         person_byte_thumbnail = BytesIO(person_buff)
 
-        person_thumb_filename = f'{pixel_hash}_{person_name}.jpg'
+        # The name is typed by the user: keep it out of the path ("AC/DC"
+        # would otherwise become a subdirectory).
+        safe_name = re.sub(r'[^\w.-]+', '_', person_name)[:100]
+        person_thumb_filename = f'{source_key}_{safe_name}.jpg'
         
         person_byte_thumbnail.seek(0)
         person_content_file = ContentFile(person_byte_thumbnail.read())
@@ -1456,9 +1299,22 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
 
         if 'person_name' not in data.keys():
             return err_404("person_name not set in body")
-        else:
-            person_name = data['person_name']
+        person_name = data['person_name']
 
+        # Refuse a blank name, an over-long one (the column is 256), and one
+        # that's already taken - including the special names like '.ignore',
+        # which every lookup by name assumes are unique (backend
+        # AUDIT_FINDINGS M12).
+        def bad_request(message):
+            return HttpResponse(json.dumps({'success': False, 'error': message}),
+                                content_type='application/json', status=400)
+        if type(person_name) is not str or not person_name.strip():
+            return bad_request("A new person needs a name.")
+        person_name = person_name.strip()
+        if len(person_name) > Person._meta.get_field('person_name').max_length:
+            return bad_request("That name is too long.")
+        if Person.objects.filter(person_name__iexact=person_name).exists():
+            return bad_request(f'Someone named "{person_name}" already exists.')
 
         new_person = Person(person_name = person_name)
         
@@ -1579,8 +1435,16 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
         if type(payload['current_person_id']) is not int:
             message = 'The type of current_person_id was not an int.'
             return render_404(request, message)
-        if payload['operation'] not in ['close_unassigned', 'close_ignored', 'close_assigned', 'confirm_proposed', 'verify_face', 'flag_for_review']:
-            message = f"Value in 'operation' key was not one of ['close_unassigned', 'close_ignored', 'close_assigned', 'confirm_proposed', 'verify_face', 'flag_for_review'], and is not implemented."
+        if payload['operation'] not in bulk_faces.OPERATIONS:
+            message = f"Value in 'operation' key was not one of {list(bulk_faces.OPERATIONS)}, and is not implemented."
+            return render_404(request, message)
+        # type() rather than isinstance(): True/False are ints to isinstance().
+        if any(type(i) is not int for i in payload['face_id_list']):
+            message = 'Every entry in face_id_list must be an int.'
+            return render_404(request, message)
+        request_id = payload.get('request_id')
+        if request_id is not None and (type(request_id) is not str or not 0 < len(request_id) <= 64):
+            message = 'request_id, if given, must be a string of 1-64 characters.'
             return render_404(request, message)
 
         current_person_id = payload['current_person_id']
@@ -1592,18 +1456,21 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
             return response
 
         # This action doesn't go through get_queryset() (it reaches the
-        # target Face rows itself, inside the background worker) -- a
-        # non-admin acting on a face outside their own collections has
-        # to be caught explicitly here instead. The face itself must be
-        # in-collection; current_person_id (who it's being assigned to)
-        # is deliberately unrestricted either way -- cross-collection
-        # identity assignment is allowed on purpose.
+        # target Face rows itself, in api/bulk_faces.py) -- a non-admin
+        # acting on a face outside their own collections has to be caught
+        # explicitly here instead. The face itself must be in-collection;
+        # current_person_id (who it's being assigned to) is deliberately
+        # unrestricted either way -- cross-collection identity assignment
+        # is allowed on purpose. Compared against the faces that exist (a
+        # deleted one is reported as not_found, not refused), counting
+        # distinct ids: the visibility filter joins through collections, so
+        # a photo in two of the user's collections used to count twice and
+        # refuse the whole request (backend AUDIT_FINDINGS M4).
         visible_ids = visible_collection_ids_for_user(request.user)
         if visible_ids is not None:
-            allowed_count = Face.objects.filter(
-                id__in=payload['face_id_list']
-            ).filter(face_visibility_q(request.user)).count()
-            if allowed_count != len(set(payload['face_id_list'])):
+            requested = Face.objects.filter(id__in=payload['face_id_list'])
+            allowed_count = requested.filter(face_visibility_q(request.user)).values('id').distinct().count()
+            if allowed_count != requested.count():
                 message = (
                     "One or more of the requested faces is not in a "
                     "collection you have access to."
@@ -1612,11 +1479,37 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
                 response.status_code = 403
                 return response
 
-        _ensure_background_worker_started()
-        background_queue.put(payload)
+        # A retry of a request whose reply was lost (the client sends the
+        # same request_id) gets the original reply back instead of re-running
+        # the action - re-running is harmless, but the second reply would
+        # report "no change" for every face and lose the before-values undo
+        # needs. Best-effort: if the cache is down, the action just runs.
+        cache_key = f'bulk_operation:{request.user.pk}:{request_id}' if request_id else None
+        if cache_key:
+            try:
+                cached_body = cache.get(cache_key)
+            except Exception:
+                cached_body = None
+            if cached_body is not None:
+                return HttpResponse(cached_body, content_type='application/json')
 
-        js = {'job_submitted': True}
-        return HttpResponse(json.dumps(js), content_type='application/json')
+        try:
+            result = bulk_faces.apply_bulk_operation(
+                payload['operation'], payload['face_id_list'], current_person_id,
+            )
+        except bulk_faces.FacesBusy:
+            message = "Some of these faces are being updated by a background job. Try again in a moment."
+            response = render(request, '404.html', context={'error': message})
+            response.status_code = 503
+            return response
+
+        body = json.dumps(result)
+        if cache_key:
+            try:
+                cache.set(cache_key, body, 600)
+            except Exception:
+                pass
+        return HttpResponse(body, content_type='application/json')
 
 def _set_image_cache_headers(response, image_type=None):
     # Every image KeyedImageView serves is normally immutable for the
