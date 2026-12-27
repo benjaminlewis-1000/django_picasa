@@ -467,7 +467,13 @@ class ServerStatsSerializer(serializers.Serializer):
             self.num_tagged = global_stats['num_tagged']
             self.verified_progress = global_stats['verified_progress']
 
-            self.imgs_per_hour_est = 1600 # An estimate -- I'm clocking 177 images in 26 minutes
+            # Images per hour while face_extraction is running (it only runs
+            # 8am-10pm, so this is hours of running, not clock hours).
+            # Measured from the debug log's every-25-images lines
+            # (2026-12-27): median ~1,000 per 55-minute run, 720-1,300 per
+            # hour depending on what else is using the CPU. 800 is
+            # deliberately on the low side.
+            self.imgs_per_hour_est = 800
             imgs_left_to_process = self.num_imgs - self.num_face_processed
             self.estimated_hours_facerec_left = imgs_left_to_process / self.imgs_per_hour_est
 
