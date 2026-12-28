@@ -170,22 +170,45 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
     from a `--parallel` worker, which crashes the run and leaves the test DB behind).
   - No migration; no server-side storage. Signing uses `SECRET_KEY`, so rotating it voids
     any open tab's undo history (harmless - undo just says the bundle isn't valid).
-- **TODO (2026-12-20): wire "confirm these deletions" into the frontend.** The removal-pass
-  guard (`filepopulator/removal_guard.py`) holds off on deleting rows when a root is missing/
-  empty, when more than half of a root vanishes, or when `REMOVAL_CONFIRM_COUNT` (500)+ files go
-  missing in one pass, and raises a `filepopulator.removal_guard.mass_missing` /
-  `.root_unavailable` `ApplicationError` naming the folders involved. Since 2026-12-24 a
-  mass_missing alert waits for two passes in a row (a folder moved while a scan ran looked like
-  815 photos vanishing for one pass; the next scan matched them as moves), and is dismissed
-  automatically once a later pass no longer sees it. Today the only way to
-  confirm is `docker exec picasa_api python manage.py confirm_removed_files --root '<folder>'`
-  (report only; add `--yes` to delete -- paths are container paths: `/photos`,
-  `/lewis_parents`, `/videos/...`). Wanted: a frontend action on that alert that shows the
-  report (rows, faces, tagged faces) and confirms. Likely shape: mirror the heartbeat alert's
-  opt-in dismiss action (`ApplicationErrorViewSet.dismiss()` + `clear_heartbeat`) -- a
-  structured field on the alert for the folder (like `related_heartbeat_task_name`, so not parsed
-  from the message; a schema change, plan first), a GET for the report, and a
-  `confirm_removal` dismiss option that runs the command's logic.
+- **Held deletions are confirmed from the frontend's bell (2026-12-28, frontend audit F1).** The
+  removal-pass guard (`filepopulator/removal_guard.py`) holds off on deleting rows when a root is
+  missing/empty, when more than half of a root vanishes, or when `REMOVAL_CONFIRM_COUNT` (500)+
+  files go missing in one pass, and raises a `filepopulator.removal_guard.mass_missing` /
+  `.root_unavailable` `ApplicationError`. A mass_missing alert waits for two passes in a row
+  (2026-12-24: a folder moved while a scan ran looked like 815 photos vanishing for one pass) and
+  is dismissed once a later pass no longer sees it; since 2026-12-28 a root_unavailable alert is
+  dismissed once the root is usable again.
+  - **Confirming:** `filepopulator/removal_confirm.py`, shared by the bell's "Review deletion"
+    dialog and `manage.py confirm_removed_files --root '<folder>'` (report only; `--yes` deletes;
+    a whole root also needs `--whole-root`; container paths: `/photos`, `/lewis_parents`,
+    `/videos/...`). Only DB rows go, plus the app's own thumbnails/face crops/transcodes/face data
+    (`ImageFile`/`VideoFile`/`Face.delete()`); the library mounts are read-only in the container.
+  - **Endpoints** on `ApplicationErrorViewSet`, admin (`is_staff`) only:
+    `GET <id>/removal_report/?folder=` (photos, videos, faces, tagged faces and whose, subfolders,
+    sample paths, unreadable count, a `fingerprint` of exactly which rows, `whole_root` reason,
+    `confirm` = what it takes, `job`); `POST <id>/confirm_removal/ {folder, fingerprint,
+    confirm_root?, confirm_count?}` -> 202 and a Celery task (`filepopulator.confirm_removed_files`);
+    `GET <id>/removal_status/` (still answers after the alert is dismissed). The folder must be the
+    alert's root or inside it. A changed fingerprint is a 409 with the new report.
+  - **No schema change.** Which root an alert is about (`alert_root()`, also the alert list's
+    `held_root` field) comes from the same text the guard already uses to find its own alerts
+    (`mass_missing_alert_key()`/`root_alert_key()` in removal_guard.py) -- keep those keys if the
+    messages are reworded; `AlertRootTests` fails otherwise.
+  - **The deletion** holds both scan advisory locks (so a scan can't be part-way through
+    re-pointing moved files - the old command didn't, and could have deleted rows a move was about
+    to re-point), re-checks the fingerprint, and re-checks each file right before its row goes
+    (one that's back is kept). If a scan holds the locks it re-queues itself every minute for up to
+    6 hours. Progress lives in the cache (`removal_confirm.job.<alert id>`); a job with no progress
+    for 30 minutes counts as dead. When nothing under the root is missing any more, its alerts are
+    dismissed. A failure logs a `filepopulator.removal_confirm` alert.
+  - **Whole root** (root missing/empty, or more than `REMOVAL_BLOCK_FRACTION` of its photos or
+    videos, `whole_root_reason()`): the app needs the root's path and the file count typed, and
+    only allows it 24h (`WHOLE_ROOT_WAIT`) after the oldest open *whole-root* alert for that root
+    (root_unavailable, or a mass_missing whose message has `BAD_DISK_WORDING`) - an older,
+    smaller alert doesn't start the clock, and one with no such alert can't be confirmed in the
+    app at all. Per the user: harder to delete a full root, since that's usually a disk that
+    didn't mount.
+  - Tests: `filepopulator/tests/test_removal_confirm.py`, `api/tests/test_held_removals.py`.
 - **Session status snapshot (2026-11-09/10) -- several threads in progress at once, noted here so
   they're not lost.** Search "box clamping without kps consistency" and "centroid check, not
   per-point" for the full write-ups behind the constraint-related items below.

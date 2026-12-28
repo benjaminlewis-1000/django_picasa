@@ -2842,6 +2842,108 @@ class ApplicationErrorViewSet(viewsets.ReadOnlyModelViewSet):
             record_heartbeat_done(error.related_heartbeat_task_name)
         return Response(api_ser.ApplicationErrorSerializer(error).data)
 
+    # --- Confirming a held deletion (frontend audit F1, 2026-12-28) ------
+    # A removal-guard alert (filepopulator/removal_guard.py) says files
+    # went missing in bulk and nothing is being deleted until someone
+    # confirms. These let the bell show what would go and confirm it; the
+    # logic is filepopulator/removal_confirm.py, shared with the
+    # confirm_removed_files command. Admin only: it deletes rows,
+    # including tagged faces, for good. The folder is always the alert's
+    # root or a folder inside it, never a path of the caller's choosing.
+
+    def _held_alert(self, request, pk):
+        """(alert, root, None) for an open held-deletion alert, otherwise
+        (None, None, an error response)."""
+        from common.models import ApplicationError
+        from filepopulator import removal_confirm
+        if not request.user.is_staff:
+            return None, None, Response({'error': 'Only an admin can review or confirm deletions.'},
+                                        status=403)
+        try:
+            alert = ApplicationError.objects.filter(pk=int(pk), dismissed=False).first()
+        except (TypeError, ValueError):
+            alert = None
+        root = removal_confirm.alert_root(alert.source, alert.message) if alert else None
+        if root is None:
+            return None, None, Response({'error': "That isn't an open alert about held deletions."},
+                                        status=404)
+        return alert, root, None
+
+    @staticmethod
+    def _held_folder(raw, root):
+        from filepopulator import removal_confirm
+        folder = removal_confirm.normalize_folder(raw) if raw else root
+        if folder is None or not removal_confirm.is_within(folder, root):
+            return None
+        return folder
+
+    @staticmethod
+    def _held_report(alert, folder, root):
+        from filepopulator import removal_confirm
+        scan, report = removal_confirm.build_report(folder, root)
+        report['alert_id'] = alert.id
+        report['confirm'] = removal_confirm.confirm_rules(report)
+        report['job'] = removal_confirm.get_job(alert.id)
+        return scan, report
+
+    @action(detail=True, methods=['get'])
+    def removal_report(self, request, pk=None):
+        alert, root, error = self._held_alert(request, pk)
+        if error:
+            return error
+        folder = self._held_folder(request.query_params.get('folder'), root)
+        if folder is None:
+            return Response({'error': f"The folder has to be {root} or a folder inside it."},
+                            status=400)
+        _, report = self._held_report(alert, folder, root)
+        return Response(report)
+
+    @action(detail=True, methods=['post'])
+    def confirm_removal(self, request, pk=None):
+        from filepopulator import removal_confirm
+        alert, root, error = self._held_alert(request, pk)
+        if error:
+            return error
+        folder = self._held_folder(request.data.get('folder'), root)
+        fingerprint = request.data.get('fingerprint')
+        if folder is None or not isinstance(fingerprint, str):
+            return Response({'error': f"Send the folder (under {root}) and the report's fingerprint."},
+                            status=400)
+        busy = {'error': 'A deletion for this alert is already under way.'}
+        if removal_confirm.job_is_active(removal_confirm.get_job(alert.id)):
+            return Response(busy, status=409)
+        scan, report = self._held_report(alert, folder, root)
+        if scan.fingerprint != fingerprint:
+            return Response({
+                'error': "The files changed since that report, so nothing was deleted. Here's the new one.",
+                'report': report,
+            }, status=409)
+        problem = removal_confirm.confirmation_problem(
+            report['confirm'], request.data.get('confirm_root'), request.data.get('confirm_count'))
+        if problem:
+            return Response({'error': problem}, status=400)
+        job = removal_confirm.start_removal(alert.id, folder, scan, request.user.get_username())
+        if job is None:
+            return Response(busy, status=409)
+        return Response({'job': job}, status=202)
+
+    @action(detail=True, methods=['get'])
+    def removal_status(self, request, pk=None):
+        # Polled while a deletion runs; still answers once the deletion has
+        # dismissed the alert.
+        from common.models import ApplicationError
+        from filepopulator import removal_confirm
+        if not request.user.is_staff:
+            return Response({'error': 'Only an admin can review or confirm deletions.'},
+                            status=403)
+        try:
+            alert = ApplicationError.objects.filter(pk=int(pk)).first()
+        except (TypeError, ValueError):
+            alert = None
+        if alert is None:
+            return Response({'error': 'No such alert.'}, status=404)
+        return Response({'job': removal_confirm.get_job(alert.id), 'alert_dismissed': alert.dismissed})
+
 
 class VideoFaceExtractionViewSet(viewsets.ViewSet):
     """On-demand, frontend-triggerable retry of videos that FAILED face

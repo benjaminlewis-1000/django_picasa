@@ -26,12 +26,16 @@ The rules, per configured root:
    a move that straddles a scan (files leave the old folder after the walk
    has passed the new one) looks exactly like a mass disappearance for one
    pass and resolves on the next. Nothing is marked or deleted while it
-   waits. When a later pass no longer sees it, its alert is dismissed.
+   waits. When a later pass no longer sees it, its alert is dismissed;
+   a "root missing or empty" alert is dismissed once the root is usable
+   again (2026-12-28).
 5. Rows outside every configured root are never touched.
 
 A genuine removal the guards block (a whole folder deleted on purpose)
-is handled by `manage.py confirm_removed_files --root <path>`, which
-deletes the confirmed-missing rows directly after showing what goes.
+is confirmed from the alert in the app's notification bell, or with
+`manage.py confirm_removed_files --root <path>` -- both go through
+removal_confirm.py, which deletes the confirmed-missing rows after
+showing what goes.
 """
 import os
 import stat
@@ -47,6 +51,14 @@ MISSING = 'missing'
 UNKNOWN = 'unknown'
 
 ALERT_SOURCE = 'filepopulator.removal_guard'
+MASS_MISSING_SOURCE = f'{ALERT_SOURCE}.mass_missing'
+ROOT_UNAVAILABLE_SOURCE = f'{ALERT_SOURCE}.root_unavailable'
+
+# In a mass_missing alert's message when most of the root went (rule 2's
+# fraction test), as opposed to a batch that only passed the confirm
+# count. removal_confirm.py reads it to tell the two apart, so a
+# whole-root deletion has to wait (F1, 2026-12-28).
+BAD_DISK_WORDING = 'which looks like the wrong disk or an emptied folder'
 
 # How long a first sighting of a rule-2 block is remembered while waiting
 # for the next pass (the shared Redis cache; if it's lost, the alert just
@@ -54,14 +66,22 @@ ALERT_SOURCE = 'filepopulator.removal_guard'
 MASS_MISSING_PENDING_SECONDS = 2 * 24 * 3600
 
 
-def _mass_missing_pending_key(label, root):
+def mass_missing_pending_key(label, root):
     return f'removal_guard.mass_missing_pending.{label}.{root}'
 
 
-def _mass_missing_alert_key(label, root):
-    # Text every mass_missing alert for this label and root contains, so a
-    # photo alert and a video alert for the same root are told apart.
+# The alert keys below are text each alert's message contains. They are
+# how the guard finds its own open alerts (one per outage, dismissed once
+# resolved), and how removal_confirm.alert_root() tells which root an
+# alert is about -- so a message rewording must keep them.
+def mass_missing_alert_key(label, root):
+    # Tells a photo alert and a video alert for the same root apart.
     return f"{label}s tracked under '{root}'"
+
+
+def root_alert_key(root):
+    # The quotes keep '/photos' from matching an alert about '/photos2'.
+    return f"'{root}'"
 
 
 def file_status(path):
@@ -198,11 +218,23 @@ def run_removal_pass(model, roots, *, label, now=None):
                 f"{label.capitalize()} root '{root}' {problem}, but {len(rows)} {label} row(s) are "
                 f"tracked under it. Nothing under it will be marked missing or deleted until it's "
                 f"back. If the disk or share isn't mounted, remount it; if the folder really was "
-                f"removed on purpose, run: manage.py confirm_removed_files --root '{root}'"
+                f"removed on purpose, use Review deletion on this alert in the app, or run: "
+                f"manage.py confirm_removed_files --root '{root}'"
             )
             settings.LOGGER.error(f"removal pass: {message}")
-            alert_once(f'{ALERT_SOURCE}.root_unavailable', f"'{root}'", message)
+            alert_once(ROOT_UNAVAILABLE_SOURCE, root_alert_key(root), message)
             continue
+
+        # The root is usable again (remounted, or files put back): its
+        # "missing or empty" alert no longer applies. Left open, a stale
+        # one would let a later outage skip the 24-hour wait before a
+        # whole-root deletion can be confirmed (removal_confirm.py).
+        from common.models import ApplicationError
+        back = ApplicationError.objects.filter(
+            source=ROOT_UNAVAILABLE_SOURCE, dismissed=False, message__contains=root_alert_key(root),
+        ).update(dismissed=True, dismissed_at=now)
+        if back:
+            settings.LOGGER.info(f"removal pass: '{root}' is usable again; dismissed {back} alert(s).")
 
         present, missing, unknown = [], [], []
         newly_missing_files = []
@@ -242,7 +274,7 @@ def run_removal_pass(model, roots, *, label, now=None):
             and n_new > settings.REMOVAL_BLOCK_FRACTION * len(rows)
         )
         needs_confirmation = n_new >= settings.REMOVAL_CONFIRM_COUNT
-        pending_key = _mass_missing_pending_key(label, root)
+        pending_key = mass_missing_pending_key(label, root)
         if looks_like_bad_disk or needs_confirmation:
             summary['skipped_roots'][root] = f'{n_new} of {len(rows)} files newly missing at once'
             if cache.get(pending_key) is None:
@@ -255,10 +287,7 @@ def run_removal_pass(model, roots, *, label, now=None):
                 )
                 continue
             if looks_like_bad_disk:
-                why = (
-                    f"more than {settings.REMOVAL_BLOCK_FRACTION:.0%} of them, which looks like the "
-                    f"wrong disk or an emptied folder"
-                )
+                why = f"more than {settings.REMOVAL_BLOCK_FRACTION:.0%} of them, {BAD_DISK_WORDING}"
             else:
                 why = f"{settings.REMOVAL_CONFIRM_COUNT} or more at once needs a human to confirm it"
             message = (
@@ -266,20 +295,19 @@ def run_removal_pass(model, roots, *, label, now=None):
                 f"{why}. Nothing under it will be marked missing or deleted until you confirm, or the "
                 f"files come back (a move inside the library resolves itself on the next scan). Mostly "
                 f"under: {_top_folders(newly_missing_files)}. If they really were removed on purpose, "
-                f"run: manage.py confirm_removed_files --root '<folder>' (use one of the folders above, "
-                f"or '{root}' for all of them)."
+                f"use Review deletion on this alert in the app, or run: manage.py confirm_removed_files "
+                f"--root '<folder>' (use one of the folders above, or '{root}' for all of them)."
             )
             settings.LOGGER.error(f"removal pass: {message}")
-            alert_once(f'{ALERT_SOURCE}.mass_missing', _mass_missing_alert_key(label, root), message)
+            alert_once(MASS_MISSING_SOURCE, mass_missing_alert_key(label, root), message)
             continue
 
         # Not (or no longer) a mass disappearance: forget a first sighting,
         # and dismiss an alert this resolved (files back, moved, or confirmed).
         cache.delete(pending_key)
-        from common.models import ApplicationError
         resolved = ApplicationError.objects.filter(
-            source=f'{ALERT_SOURCE}.mass_missing', dismissed=False,
-            message__contains=_mass_missing_alert_key(label, root),
+            source=MASS_MISSING_SOURCE, dismissed=False,
+            message__contains=mass_missing_alert_key(label, root),
         ).update(dismissed=True, dismissed_at=now)
         if resolved:
             settings.LOGGER.info(

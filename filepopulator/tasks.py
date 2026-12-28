@@ -114,6 +114,16 @@ def load_videos_into_db():
                 "load_videos_into_db: the scan didn't complete; skipping the removal pass this run."
             )
 
+@shared_task(ignore_result=True, name='filepopulator.confirm_removed_files')
+def confirm_removed_files_task(alert_id, job_id, folder, fingerprint, requested_by, waits=0):
+    # A deletion confirmed from the notification bell (removal_confirm.py,
+    # frontend audit F1, 2026-12-28). A task of its own because it can take
+    # minutes: each row is deleted one at a time so its thumbnails go too.
+    # While a scan holds the library it re-queues itself a minute later.
+    from .removal_confirm import run_confirmed_removal
+    run_confirmed_removal(alert_id, job_id, folder, fingerprint, requested_by, waits=waits)
+
+
 @shared_task(ignore_result=True, name='filepopulator.check_mod_dates')
 def check_mod_dates():
     check_file_mods()

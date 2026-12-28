@@ -561,11 +561,27 @@ class ScheduleRuleSerializer(serializers.ModelSerializer):
 
 
 class ApplicationErrorSerializer(serializers.ModelSerializer):
+    # The library root a held-deletion alert is about (filepopulator.
+    # removal_confirm.alert_root), so the bell can offer "Review deletion";
+    # None for every other alert. Worked out from the alert's text the same
+    # way the removal guard finds its own alerts, so no column (F1, 2026-12-28).
+    held_root = serializers.SerializerMethodField()
+
     class Meta:
         model = ApplicationError
         fields = ['id', 'source', 'message', 'created_at', 'dismissed', 'dismissed_at',
-                  'related_heartbeat_task_name', 'related_video_id']
+                  'related_heartbeat_task_name', 'related_video_id', 'held_root']
         read_only_fields = fields
+
+    def get_held_root(self, obj):
+        from filepopulator import removal_confirm
+        if obj.source not in removal_confirm.HELD_SOURCES:
+            return None
+        # One roots query per response, not per alert (a list's children
+        # share the context).
+        if '_configured_roots' not in self.context:
+            self.context['_configured_roots'] = removal_confirm.configured_roots()
+        return removal_confirm.alert_root(obj.source, obj.message, self.context['_configured_roots'])
 
 
 class CameraGpsBackfillStatusSerializer(serializers.Serializer):

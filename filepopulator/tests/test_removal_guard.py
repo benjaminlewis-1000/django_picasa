@@ -195,6 +195,10 @@ class RemovalPassGuardTests(_RootFixture, TestCase):
 
     def _big_batch_in_subfolder(self, n_total=10, n_gone=4):
         root = self.make_root()
+        # A configured root, as every root is on the live system: otherwise
+        # confirm_removed_files would treat the emptied subfolder as a root
+        # of its own, and want --whole-root.
+        PhotoCollection.objects.create(name=f'Batch {root}', root_directory=root)
         sub = os.path.join(root, 'Old trip')
         os.makedirs(sub)
         keep = self.make_rows(root, n_total - n_gone)
@@ -497,7 +501,7 @@ class ConfirmRemovedFilesCommandTests(_RootFixture, TestCase):
         self.make_rows(root, 2)
         self.make_rows(root, 1, model=VideoFile)
         shutil.rmtree(root)
-        self._run('--root', root, '--yes')
+        self._run('--root', root, '--yes', '--whole-root')  # see test_removal_confirm.CommandTests
         self.assertEqual(ImageFile.objects.count(), 0)
         self.assertEqual(VideoFile.objects.count(), 0)
 
