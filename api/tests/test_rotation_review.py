@@ -44,6 +44,39 @@ class RotationReviewListViewTests(ApiTestCase):
         self.assertIn(f"id={self.flagged.id}", row['preview_url'])
         self.assertIn(settings.RANDOM_ACCESS_KEY, row['preview_url'])
 
+    def _flag(self, image):
+        image.rotation_scan_state = ImageFile.RotationScanState.FLAGGED
+        image.save(update_fields=['rotation_scan_state'])
+        return image
+
+    def test_face_counts_are_per_image(self):
+        second = self._flag(self.make_image(relative_fixture="naming/good/3.JPEG"))
+        self.make_face(second)
+        self.make_face(second, box_left=2, box_top=2)
+        self.make_face(self.not_flagged)
+        third = self._flag(self.make_image(relative_fixture="naming/good/4.jpeg"))
+
+        resp = self.client.get("/api/rotation_review/")
+        counts = {r['id']: r['face_count'] for r in resp.data['results']}
+        self.assertEqual(counts, {self.flagged.id: 1, second.id: 2, third.id: 0})
+
+    def test_query_count_does_not_grow_with_the_page(self):
+        # dev_facewire AUDIT.md E8: face counts used to be one query per row.
+        def queries_for_page():
+            from django.db import connection
+            from django.test.utils import CaptureQueriesContext
+            with CaptureQueriesContext(connection) as ctx:
+                resp = self.client.get("/api/rotation_review/")
+            self.assertEqual(resp.status_code, status.HTTP_200_OK)
+            return len(resp.data['results']), len(ctx.captured_queries)
+
+        rows_before, queries_before = queries_for_page()
+        for fixture in ("naming/good/3.JPEG", "naming/good/4.jpeg"):
+            self.make_face(self._flag(self.make_image(relative_fixture=fixture)))
+        rows_after, queries_after = queries_for_page()
+        self.assertEqual(rows_after, rows_before + 2)
+        self.assertEqual(queries_after, queries_before)
+
     def test_limit_and_keyset_paging_are_respected(self):
         second = self.make_image(relative_fixture="naming/good/3.JPEG")
         second.rotation_scan_state = ImageFile.RotationScanState.FLAGGED

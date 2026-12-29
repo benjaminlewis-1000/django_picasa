@@ -312,22 +312,25 @@ class PersonViewSet(viewsets.GenericViewSet):
 
     @action(detail=True, methods=['put'])
     def toggle_further_unlikely(self, request, pk=None):
-        # Accessible as <root>/api/people/<face_id>/toggle_further_unlikely/
-        # Accept: HTML PUT
-        # Given face_id in the URL, toggle the further_images_unlikely property. 
+        # PUT <root>/api/people/<person_id>/toggle_further_unlikely/
+        # Body {"value": true|false} sets further_images_unlikely to that,
+        # so a retried request can't flip it back (dev_facewire AUDIT.md
+        # M11/L4). With no body it toggles, as it always did.
+        # Reply: {success, further_images_unlikely}.
         person = self.get_object()
 
-        def err_404(message=""):
-            msg_start = f'Invalid toggle unlikely request. \n\n'
-            msg_start += message
-            err_404 = render_404(request, msg_start)
-            return err_404
+        if 'value' in request.data:
+            value = request.data['value']
+            if type(value) is not bool:
+                js = {'success': False, 'error': 'value must be true or false.'}
+                return HttpResponse(json.dumps(js), content_type='application/json', status=400)
+        else:
+            value = not person.further_images_unlikely
 
-        unlikely = person.further_images_unlikely
-        person.further_images_unlikely = not unlikely
+        person.further_images_unlikely = value
         person.save()
 
-        js = {'success': True, }
+        js = {'success': True, 'further_images_unlikely': value}
         return HttpResponse(json.dumps(js), content_type='application/json')
 
     @action(detail=True, methods=['put'])

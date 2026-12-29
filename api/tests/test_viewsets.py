@@ -570,6 +570,35 @@ class PersonViewSetTests(ApiTestCase):
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         person.refresh_from_db()
         self.assertTrue(person.further_images_unlikely)
+        self.assertIs(resp.json()['further_images_unlikely'], True)
+
+    def test_further_unlikely_explicit_value_is_safe_to_repeat(self):
+        # dev_facewire AUDIT.md M11/L4: a retried request (first reply lost)
+        # must not flip the setting back.
+        person = Person.objects.create(person_name="Explicit")
+        person.highlight_img.save("p.jpg", ContentFile(_tiny_jpeg_bytes()), save=True)
+        url = f"/api/people/{person.id}/toggle_further_unlikely/"
+        for _ in range(2):
+            resp = self.client.put(url, {"value": True}, format="json")
+            self.assertEqual(resp.status_code, status.HTTP_200_OK)
+            self.assertIs(resp.json()['further_images_unlikely'], True)
+            person.refresh_from_db()
+            self.assertTrue(person.further_images_unlikely)
+        for _ in range(2):
+            resp = self.client.put(url, {"value": False}, format="json")
+            self.assertEqual(resp.status_code, status.HTTP_200_OK)
+            person.refresh_from_db()
+            self.assertFalse(person.further_images_unlikely)
+
+    def test_further_unlikely_value_must_be_a_boolean(self):
+        person = Person.objects.create(person_name="Strict")
+        person.highlight_img.save("p.jpg", ContentFile(_tiny_jpeg_bytes()), save=True)
+        url = f"/api/people/{person.id}/toggle_further_unlikely/"
+        for bad in ("true", 1, None):
+            resp = self.client.put(url, {"value": bad}, format="json")
+            self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST, bad)
+        person.refresh_from_db()
+        self.assertFalse(person.further_images_unlikely)
 
     def test_list_and_retrieve_are_not_exposed(self):
         # PersonViewSet is deliberately a bare GenericViewSet, not a

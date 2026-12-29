@@ -20,7 +20,7 @@
 import re
 
 from django.conf import settings
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.db.models.expressions import RawSQL
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -29,6 +29,7 @@ from rest_framework.views import APIView
 import common
 from api.mobile_views import _clamped_limit
 from common.task_by_name import TaskByName
+from face_manager.models import Face
 from filepopulator.models import ImageFile
 
 # By name, not imported from face_manager.tasks: importing that module loads
@@ -149,6 +150,16 @@ class RotationReviewListView(APIView):
         has_more = len(page) > limit
         page = page[:limit]
 
+        # Every row's face count in one query, not one query per row
+        # (dev_facewire AUDIT.md E8).
+        face_counts = dict(
+            Face.objects.filter(source_image_file_id__in=[image.id for image in page])
+            .order_by()
+            .values('source_image_file_id')
+            .annotate(n=Count('id'))
+            .values_list('source_image_file_id', 'n')
+        )
+
         def sort_key_for(image):
             return f"{image._shuffle_key}:{image.id}" if seeded else str(image.id)
 
@@ -157,7 +168,7 @@ class RotationReviewListView(APIView):
                 'id': image.id,
                 'filename': image.filename,
                 'proposed_rotation_degrees': image.proposed_rotation_degrees,
-                'face_count': image.face_set.count(),
+                'face_count': face_counts.get(image.id, 0),
                 'preview_url': _preview_url(host_url, image),
                 'sort_key': sort_key_for(image),
             }
