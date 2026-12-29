@@ -569,7 +569,7 @@ class MobileNameList(APIView):
 
     def get(self, request, *args, **kwargs):
         names = list(
-            Person.objects.exclude(person_name__in=settings.IGNORED_NAMES)
+            Person.objects.active().exclude(person_name__in=settings.IGNORED_NAMES)
             .order_by('person_name')
             .values_list('person_name', flat=True)
         )

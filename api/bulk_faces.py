@@ -35,12 +35,15 @@ changed since in any review column - not only the ones the action changed
 - is left alone and reported as skipped, so undo can't, say, send a face
 back to Unassigned that the phone app has verified in the meantime.
 """
+from datetime import timedelta
+
 from django.conf import settings
 from django.core import signing
 from django.db import transaction, connection
-from django.db.models import F
+from django.db.models import F, Q
 from django.db.models.expressions import RawSQL
 from django.db.utils import OperationalError
+from django.utils import timezone
 
 from face_manager.models import Face, Person
 
@@ -314,21 +317,31 @@ UNDO_MAX_AGE = 24 * 60 * 60  # seconds
 UNDO_VERSION = 1
 MAX_UNDO_BUNDLES = 10  # per restore request
 
+# A person hidden for removal (Person.remove_after: a merge's source, or a
+# new person emptied by an undo) is kept this long, so whatever hid them can
+# still be undone: past UNDO_MAX_AGE, plus a margin so the bundle always
+# expires before the person is deleted.
+HIDDEN_PERSON_KEPT_FOR = timedelta(seconds=UNDO_MAX_AGE) + timedelta(hours=1)
+
 # Columns holding a person id - restoring one needs that person to still
 # exist (faces of a deleted person are moved to Unassigned by the foreign
-# key, so a bundle can name a person who's gone).
+# key, so a bundle can name a person who's gone) and not be hidden for
+# removal.
 PERSON_COLUMNS = ['declared_name_id'] + POSS
 
 
-def make_undo_token(user_pk, entries):
+def make_undo_token(user_pk, entries, extra=None, allow_empty=False):
     """Sign an undo bundle for user_pk. entries: [face_id, full_before,
     changed_after] per changed face - full_before is the face's whole
     STATE_FIELDS row before the change, changed_after the columns the change
-    wrote. Returns None when there's nothing to undo."""
-    if not entries:
+    wrote. extra: more keys for the bundle - 'kind' ('merge' for
+    api/person_merge.py's bundles) and 'new_person' (the id of the person
+    face_to_new_person created). Returns None when there's nothing to undo,
+    unless allow_empty (a merge of a person with no faces still hides them)."""
+    if not entries and not allow_empty:
         return None
     return signing.dumps(
-        {'v': UNDO_VERSION, 'user': user_pk, 'faces': entries},
+        {'v': UNDO_VERSION, 'user': user_pk, 'faces': entries, **(extra or {})},
         salt=UNDO_SALT, compress=True,
     )
 
@@ -342,9 +355,10 @@ def undo_entry(face_id, before_row, after_row):
     return [face_id, {c: before_row[c] for c in STATE_FIELDS}, changed]
 
 
-def read_undo_token(token, user_pk):
-    """The entries of a bundle made by make_undo_token for this user.
-    Raises UndoRefused if it's expired, altered, or someone else's."""
+def read_undo_bundle(token, user_pk):
+    """The whole bundle made by make_undo_token for this user: {'faces':
+    entries, plus any extra keys}. Raises UndoRefused if it's expired,
+    altered, or someone else's."""
     try:
         data = signing.loads(token, salt=UNDO_SALT, max_age=UNDO_MAX_AGE)
     except signing.SignatureExpired:
@@ -355,37 +369,79 @@ def read_undo_token(token, user_pk):
         raise UndoRefused("The undo information for that action isn't valid.")
     if data.get('user') != user_pk:
         raise UndoRefused('That action was made by someone else.', status=403)
-    return data['faces']
+    return data
+
+
+def read_undo_token(token, user_pk):
+    """The face entries of a bundle made by make_undo_token for this user."""
+    return read_undo_bundle(token, user_pk)['faces']
+
+
+def name_taken(person):
+    """Whether someone other than `person`, not hidden, has their name
+    (ignoring case) - bringing `person` back would make two of them."""
+    return (Person.objects.active().filter(person_name__iexact=person.person_name)
+            .exclude(id=person.id).exists())
+
+
+def unhide_person(person):
+    """Bring back a person hidden for removal (call with their row locked).
+    Raises UndoRefused if someone else has taken their name meanwhile."""
+    if person.remove_after is None:
+        return
+    if name_taken(person):
+        raise UndoRefused(f'Someone else is now named "{person.person_name}". Rename them, then try again.',
+                          status=409)
+    person.remove_after = None
+    person.save(update_fields=['remove_after'])
+
+
+def person_is_empty(person_id):
+    """No face is declared to or suggested for this person."""
+    refers = Q(declared_name_id=person_id)
+    for p in POSS:
+        refers |= Q(**{p: person_id})
+    return not Face.objects.filter(refers).exists()
 
 
 def bundle_face_ids(bundles):
     return list(dict.fromkeys(entry[0] for entry in (e for b in bundles for e in b)))
 
 
-def restore_faces(bundles, direction):
+def restore_faces(bundles, direction, new_people=()):
     """Undo (direction 'undo') or redo ('redo') the changes in these bundles,
     given in the order they were made. Undo walks them newest first.
 
     A face is restored only if its whole review state (STATE_FIELDS) is
     exactly what the change left (undo) or what it found (redo). Otherwise
     it's skipped: 'changed_since', 'not_found' (deleted), or 'person_gone'
-    (the state to restore names a person who's since been deleted). A face
-    already in the state being restored counts as applied with no change.
+    (the state to restore names a person who's since been deleted, or is
+    hidden for removal). A face already in the state being restored counts
+    as applied with no change.
+
+    new_people: ids of people the actions created (face_to_new_person).
+    Undo hides one for removal if it leaves them with no faces at all; redo
+    brings them back first (UndoRefused, nothing written, if someone else
+    has taken their name since).
 
     Returns {'direction', 'applied': [{id, before, after}], 'skipped':
-    [{id, reason}]}, before/after holding the columns this restore changed.
-    Raises FacesBusy, writing nothing, if a face stayed locked past
-    LOCK_TIMEOUT.
+    [{id, reason}], 'hidden_people': [ids]}, before/after holding the
+    columns this restore changed. Raises FacesBusy, writing nothing, if a
+    face stayed locked past LOCK_TIMEOUT.
     """
     if direction not in ('undo', 'redo'):
         raise ValueError(f'unknown direction {direction!r}')
     ordered = list(reversed(bundles)) if direction == 'undo' else list(bundles)
     state_fields = set(STATE_FIELDS)
 
-    applied, skipped = [], []
+    applied, skipped, hidden_people = [], [], []
     try:
         with transaction.atomic():
             rows = _locked_rows(bundle_face_ids(bundles))
+            created = list(Person.objects.select_for_update().filter(id__in=new_people).order_by('id'))
+            if direction == 'redo':
+                for person in created:
+                    unhide_person(person)
 
             # Which people named by the states to restore still exist - one
             # query for the whole request.
@@ -395,7 +451,7 @@ def restore_faces(bundles, direction):
                     source = full_before if direction == 'undo' else changed_after
                     wanted_people.update(source[c] for c in PERSON_COLUMNS
                                          if c in changed_after and source[c] is not None)
-            existing_people = set(Person.objects.filter(id__in=wanted_people).values_list('id', flat=True))
+            existing_people = set(Person.objects.active().filter(id__in=wanted_people).values_list('id', flat=True))
 
             pending = {}  # face id -> {column: value} to write
             for bundle in ordered:
@@ -433,10 +489,17 @@ def restore_faces(bundles, direction):
                     pending.setdefault(face_id, {}).update(writes)
 
             _write_rows(pending)
+
+            if direction == 'undo':
+                for person in created:
+                    if person.remove_after is None and person_is_empty(person.id):
+                        person.remove_after = timezone.now() + HIDDEN_PERSON_KEPT_FOR
+                        person.save(update_fields=['remove_after'])
+                        hidden_people.append(person.id)
     except OperationalError as e:
         _busy_as_faces_busy(e)
 
-    return {'direction': direction, 'applied': applied, 'skipped': skipped}
+    return {'direction': direction, 'applied': applied, 'skipped': skipped, 'hidden_people': hidden_people}
 
 
 def _write_rows(pending):

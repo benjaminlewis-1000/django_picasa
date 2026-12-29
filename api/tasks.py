@@ -33,3 +33,15 @@ def cleanup_stale_uploads():
         count += 1
     stale.delete()
     settings.LOGGER.debug(f"cleanup_stale_uploads: removed {count} stale upload session(s).")
+
+
+@shared_task(ignore_result=True, name='api.remove_hidden_people')
+def remove_hidden_people():
+    """Deletes the people hidden for removal whose time has come - merged
+    away, or emptied by undoing the send-to-new-person that created them,
+    over a day ago (Person.remove_after; api/person_merge.py)."""
+    from api.person_merge import remove_hidden_people as remove
+
+    deleted, put_back = remove()
+    if deleted or put_back:
+        settings.LOGGER.info(f"remove_hidden_people: deleted {deleted}; put back in the list {put_back}.")

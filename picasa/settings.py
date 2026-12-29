@@ -786,6 +786,14 @@ CELERY_BEAT_SCHEDULE = {
         # jobs above/below.
         'schedule': crontab(minute='15', hour='1'),
     },
+   'remove_hidden_people': {
+        'task': 'api.remove_hidden_people',
+        # Deletes people hidden for removal more than a day ago (a merge's
+        # source, or a new person emptied by an undo - api/person_merge.py).
+        # Hourly and cheap (one query when there's nothing to do), so a
+        # person goes 25-26 hours after being hidden.
+        'schedule': crontab(minute='25', hour='*'),
+    },
    'check_task_heartbeats': {
         'task': 'common.check_task_heartbeats',
         # Watches common/tasks.py's HEARTBEAT_REGISTRY (currently just

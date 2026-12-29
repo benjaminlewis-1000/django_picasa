@@ -61,8 +61,27 @@ def get_default_blank_person():
 
     return blank_face_default
 
+class PersonQuerySet(models.QuerySet):
+    def active(self):
+        """People not hidden for removal (see Person.remove_after) - what
+        every list of people a human picks from should show."""
+        return self.filter(remove_after__isnull=True)
+
+
 class Person(models.Model):
+    objects = PersonQuerySet.as_manager()
+
     person_name = models.CharField(max_length=256)
+
+    # Set on a person who's hidden and due to be deleted after this time:
+    # the source of a merge (api/person_merge.py), or a person left empty by
+    # undoing the send-to-new-person that created them. Kept until then so
+    # the merge (or the send) can still be undone - undo puts faces back on
+    # the person they came from, by id. Lists of people leave them out
+    # (Person.objects.active()); api.remove_hidden_people deletes them once
+    # this passes. NULL for everyone else. Nullable, so a worker still on
+    # older code can't violate it (frontend audit H3/M9, 2026-12-28).
+    remove_after = models.DateTimeField(null=True, blank=True, default=None)
     # I'd rather the highlight be its own image rather than
     # a link to a face in case the face gets deleted or moved.
     highlight_img = models.ImageField(upload_to=face_highlight_path, default=None)

@@ -17,6 +17,7 @@ from datetime import datetime
 from django.conf import settings
 from django.db.models import Count, Q, F
 from django.db.models.functions import Abs
+from face_manager import gallery_changes
 from face_manager.models import Person, Face
 from face_manager.safe_save import bulk_update_faces_if_unchanged, face_snapshot
 from filepopulator.models import ImageFile
@@ -372,7 +373,8 @@ class faceAssigner():
         criterion_unlikely = Q(further_images_unlikely=False)
 
         # assigned_people = Person.objects.annotate(c=Count('face_declared', filter=criterion_ign & criterion_unlikely)).filter(c__gt=self.MIN_NUM_FACES)
-        assigned_people = Person.objects.annotate(c=Count('face_declared', filter=criterion_ign )).filter(c__gt=self.MIN_NUM_FACES)
+        # .active(): never suggest a person hidden for removal (merged away).
+        assigned_people = Person.objects.active().annotate(c=Count('face_declared', filter=criterion_ign )).filter(c__gt=self.MIN_NUM_FACES)
 
         self.likely_people_ids = [p.id for p in assigned_people]
         self.num_likely_people = len(self.likely_people_ids)
@@ -556,6 +558,27 @@ class faceAssigner():
 
         changed = not cache_is_valid
 
+        # Cached galleries that can't be trusted any more (2026-12-28, with
+        # merging people in one request - dev_facewire AUDIT.md H3): a person
+        # who's no longer a likely candidate (deleted, merged away or hidden
+        # for removal, or fallen below MIN_NUM_FACES) used to stay in the
+        # comparison gallery until the cache was next rebuilt, up to
+        # CACHE_MAX_AGE_DAYS later, and keep being suggested; and a person
+        # whose gallery changed wholesale (a merge - face_manager/
+        # gallery_changes.py) is rebuilt by the top-up loop below rather than
+        # compared against the old copy. Read before any face data, so a
+        # mark made while this runs is kept for the next run.
+        marks_read_at = time.time()
+        marked = gallery_changes.changed_since_marked()
+        likely = set(self.likely_people_ids)
+        for pid in set(self.embedding_dict) | set(self.candidate_dict):
+            if pid not in likely or pid in marked:
+                for d in (self.candidate_dict, self.embedding_dict, self.norm_dict, self.threshold_dict,
+                          self.lvface_gallery_dict, self.video_embedding_dict, self.video_norm_dict):
+                    d.pop(pid, None)
+                if pid in likely:
+                    changed = True
+
         for face_id in tqdm(self.likely_people_ids):
 
             if face_id in self.candidate_dict.keys() and \
@@ -699,6 +722,7 @@ class faceAssigner():
                     pickle.dump(all_dict, ph)
             except:
                 os.remove(self.ENCODINGS_PKL_FILE)
+        gallery_changes.clear(marked, marks_read_at)
 
         # Per-person windowed-classification override (Person.
         # use_windowed_classification/classification_window_days) --

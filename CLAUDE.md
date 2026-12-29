@@ -170,6 +170,11 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
     from a `--parallel` worker, which crashes the run and leaves the test DB behind).
   - No migration; no server-side storage. Signing uses `SECRET_KEY`, so rotating it voids
     any open tab's undo history (harmless - undo just says the bundle isn't valid).
+  - Since 2026-12-29 (with the merge, below): a `face_to_new_person` bundle carries
+    `new_person`; undoing it hides that person (`remove_after`) once they have no faces or
+    suggestions left, so `api.remove_hidden_people` deletes them a day later and the name is
+    free (the reply lists them in `hidden_people`); redo unhides them first, refused (409) if
+    someone has taken the name. `restore` refuses a merge bundle (that's `/people/undo_merge/`).
 - **Held deletions are confirmed from the frontend's bell (2026-12-28, frontend audit F1).** The
   removal-pass guard (`filepopulator/removal_guard.py`) holds off on deleting rows when a root is
   missing/empty, when more than half of a root vanishes, or when `REMOVAL_CONFIRM_COUNT` (500)+
@@ -209,6 +214,41 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
     app at all. Per the user: harder to delete a full root, since that's usually a disk that
     didn't mount.
   - Tests: `filepopulator/tests/test_removal_confirm.py`, `api/tests/test_held_removals.py`.
+- **Merging people in one request (2026-12-29, frontend audit H3/M9).** `api/person_merge.py`
+  (module docstring has the rules): `POST /api/people/<source>/merge/ {target_id, request_id?}`,
+  `POST /api/people/undo_merge/ {undo_token, request_id?}`, `GET /api/people/<source>/merge_preview/`
+  (`{faces, verified, suggestions, rejections}`); `is_staff` only. The frontend used to do it
+  with one `assign_face_to_person` per face, for the first 2,000 only, un-verifying each and
+  leaving suggestions and the empty source behind.
+  - One transaction, faces locked like the bulk actions (10 s, else 503), found with three
+    separate queries (declared / any suggestion slot / `rejected_fields @>`; an OR would scan the
+    table). Declared faces move and keep `validated` (cluster group cleared); suggestions move in
+    their slot, still suggestions; "not the source" becomes "not the target" except on a face
+    that ends up the target's; the target isn't suggested where they're declared or ruled out;
+    faces not naming the source aren't touched. The target keeps their own details.
+  - **`Person.remove_after`** (migration 0031, nullable): the source is hidden, not deleted, so
+    the merge can be undone. `Person.objects.active()` leaves hidden people out of the people
+    lists (frontend, names-only, mobile), the timeline, windowed classification and the
+    classifier's candidates; `bulk_operation`/`assign_face_to_person` refuse a hidden person
+    (409 `HIDDEN_PERSON_MESSAGE`); a hidden person's name is free (rename, new person). Celery
+    beat `remove_hidden_people` (hourly at :25, task `api.remove_hidden_people`) deletes people
+    25 h after hiding (the undo window + 1 h): it drops their stray suggestions first (the FK
+    would otherwise make them suggestions of Unassigned), and puts back - with an alert - anyone
+    who has faces declared to them after all.
+  - Undo = the bulk_faces bundle format with `kind: 'merge'`; brings the source back (refused if
+    someone has their name, or they're deleted), then the usual whole-state compare-and-restore.
+    The token is ~35 bytes per changed face (1.7 MB for the biggest person), so `undo_merge` uses
+    `LargeJSONParser` (64 MB cap): DRF 3.18's JSONParser reads `request.body`, which enforces
+    `DATA_UPLOAD_MAX_MEMORY_SIZE` (2.5 MB).
+  - The classifier's 3-day embedding cache: a merge marks both people in
+    `face_manager/gallery_changes.py` (Redis key `face_manager.galleries_changed`), and
+    `assign_faces.load_encodings` rebuilds marked people's cached galleries (and drops people no
+    longer likely) on its next run, clearing only marks older than its read.
+  - Prod, rolled back (2026-12-29): the biggest person (33,120 faces + 14,887 suggestions,
+    49,699 faces changed) merges in ~15-20 s and undoes in ~17 s, every face back exactly.
+  - Deploy needs: `migrate` (0031), gunicorn HUP, Celery worker restart (new task) **and a beat
+    restart** (new schedule entry). Tests: `api/tests/test_person_merge.py`,
+    `face_manager/tests/test_merge_classifier_cache.py`.
 - **Session status snapshot (2026-11-09/10) -- several threads in progress at once, noted here so
   they're not lost.** Search "box clamping without kps consistency" and "centroid check, not
   per-point" for the full write-ups behind the constraint-related items below.

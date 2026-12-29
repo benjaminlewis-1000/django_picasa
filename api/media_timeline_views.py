@@ -129,7 +129,7 @@ class MediaTimelinePeopleView(APIView):
             earliest_by_person = {row[0]: row[1] for row in cursor.fetchall()}
 
         people = (
-            Person.objects.annotate(declared_count=Count('face_declared'))
+            Person.objects.active().annotate(declared_count=Count('face_declared'))
             .filter(declared_count__gt=0)
             .exclude(person_name__in=settings.IGNORED_NAMES)
             .order_by('person_name')

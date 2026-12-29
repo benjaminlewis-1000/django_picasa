@@ -38,6 +38,8 @@ from queue import Queue
 from rest_framework import viewsets, filters
 from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import action
+from rest_framework.exceptions import ParseError
+from rest_framework.parsers import BaseParser
 from rest_framework.permissions import IsAuthenticated, AllowAny, IsAdminUser
 from rest_framework.response import Response
 from rest_framework.reverse import reverse, reverse_lazy
@@ -47,7 +49,7 @@ from common.task_by_name import TaskByName
 from time import sleep
 import api.serializers as api_ser
 from api.models import FrontendSetting, ScheduleRule, SlideshowConfig, resolve_active_slideshow_config
-from api import bulk_faces
+from api import bulk_faces, person_merge
 from queue import Queue
 import base64
 import common
@@ -92,6 +94,36 @@ def render_404(request, message):
     response = render(request, '404.html', context = {'error': message})
     response.status_code = 404
     return response
+
+
+# A face action naming a person hidden for removal (api/person_merge.py) -
+# merged into someone else, or created by an action that was then undone;
+# typically a page that was open from before.
+HIDDEN_PERSON_MESSAGE = ('That person was merged into someone else or removed. '
+                         'Reload the page to see the current list of people.')
+
+
+class LargeJSONParser(BaseParser):
+    """JSON, for a body bigger than Django's DATA_UPLOAD_MAX_MEMORY_SIZE
+    (2.5MB). DRF's own JSONParser reads request.body, which enforces that
+    limit; DRF hands any other parser the raw stream. Used only for
+    /people/undo_merge/: a merge's undo token is about 35 bytes per face it
+    changed (1.7MB for the biggest person on prod, 2026-12-29), so the limit
+    would leave a bigger merge done but not undoable. DRF checks the user and
+    permissions before it parses, so only a signed-in user gets this far."""
+    media_type = 'application/json'
+    MAX_BYTES = 64 * 1024 * 1024
+
+    def parse(self, stream, media_type=None, parser_context=None):
+        if stream is None:
+            return {}
+        data = stream.read(self.MAX_BYTES + 1)
+        if len(data) > self.MAX_BYTES:
+            raise ParseError('Request body too large.')
+        try:
+            return json.loads(data)
+        except ValueError as e:
+            raise ParseError(f'JSON parse error - {e}')
 
 
 # --- Shared by bulk_operation and restore (FaceViewSet) ---------------------
@@ -313,7 +345,8 @@ class PersonViewSet(viewsets.GenericViewSet):
             js = {'success': False, 'error': 'Name cannot be empty.'}
             return HttpResponse(json.dumps(js), content_type='application/json', status=400)
 
-        if Person.objects.filter(person_name=new_name).exclude(pk=person.pk).exists():
+        # People hidden for removal (merged away) don't hold on to their name.
+        if Person.objects.active().filter(person_name=new_name).exclude(pk=person.pk).exists():
             js = {'success': False, 'error': 'A person with that name already exists.'}
             return HttpResponse(json.dumps(js), content_type='application/json', status=400)
 
@@ -346,6 +379,78 @@ class PersonViewSet(viewsets.GenericViewSet):
 
         js = {'success': True, 'birth_date': person.birth_date.isoformat() if person.birth_date else None}
         return HttpResponse(json.dumps(js), content_type='application/json')
+
+    # --- Merging (api/person_merge.py; dev_facewire AUDIT.md H3/M9) ---
+    # Admin only: a merge moves faces across every collection.
+
+    @staticmethod
+    def _merge_error(message, status_code):
+        return HttpResponse(json.dumps({'error': message}), content_type='application/json', status=status_code)
+
+    @action(detail=True, methods=['get'])
+    def merge_preview(self, request, pk=None):
+        # GET <root>/api/people/<person_id>/merge_preview/
+        # -> {faces, verified, suggestions, rejections}: what a merge would move.
+        if not request.user.is_staff:
+            return self._merge_error('Only an admin can merge people.', 403)
+        person = self.get_object()
+        return HttpResponse(json.dumps(person_merge.preview(person.id)), content_type='application/json')
+
+    @action(detail=True, methods=['post'])
+    def merge(self, request, pk=None):
+        # POST <root>/api/people/<source_id>/merge/
+        # Body: {target_id, request_id?}. Reply: person_merge.merge_people().
+        if not request.user.is_staff:
+            return self._merge_error('Only an admin can merge people.', 403)
+        try:
+            source_id = int(pk)
+        except (TypeError, ValueError):
+            return self._merge_error('Unknown person.', 404)
+        target_id = request.data.get('target_id')
+        if type(target_id) is not int:
+            return self._merge_error('target_id must be a person id.', 400)
+        request_id = request.data.get('request_id')
+        if _bad_request_id(request_id):
+            return self._merge_error('request_id, if given, must be a string of 1-64 characters.', 400)
+
+        cached = _cached_reply('person_merge', request, request_id)
+        if cached:
+            return cached
+        try:
+            result = person_merge.merge_people(source_id, target_id, request.user.pk)
+        except person_merge.MergeRefused as e:
+            return self._merge_error(e.message, e.status)
+        except bulk_faces.FacesBusy:
+            return self._merge_error('Some of these faces are being updated by a background job. '
+                                     'Try again in a moment.', 503)
+        return _reply_and_remember('person_merge', request, request_id, result)
+
+    @action(detail=False, methods=['post'], parser_classes=[LargeJSONParser])
+    def undo_merge(self, request, pk=None):
+        # POST <root>/api/people/undo_merge/
+        # Body: {undo_token (the merge's), request_id?}.
+        # Reply: {source, target, applied (count), skipped: [{id, reason}]}.
+        if not request.user.is_staff:
+            return self._merge_error('Only an admin can merge people.', 403)
+        token = request.data.get('undo_token')
+        if type(token) is not str:
+            return self._merge_error('undo_token must be a string.', 400)
+        request_id = request.data.get('request_id')
+        if _bad_request_id(request_id):
+            return self._merge_error('request_id, if given, must be a string of 1-64 characters.', 400)
+
+        cached = _cached_reply('person_undo_merge', request, request_id)
+        if cached:
+            return cached
+        try:
+            bundle = bulk_faces.read_undo_bundle(token, request.user.pk)
+            result = person_merge.undo_merge(bundle)
+        except bulk_faces.UndoRefused as e:
+            return self._merge_error(e.message, e.status)
+        except bulk_faces.FacesBusy:
+            return self._merge_error('Some of these faces are being updated by a background job. '
+                                     'Try again in a moment.', 503)
+        return _reply_and_remember('person_undo_merge', request, request_id, result)
 
 class PersonListView(APIView):
     permission_classes = (IsAuthenticated,)
@@ -391,7 +496,7 @@ class PersonListView(APIView):
         # already does for existing callers.
         if params.get('lightweight', '').lower() == 'true':
             people = (
-                Person.objects.exclude(person_name__in=settings.IGNORED_NAMES)
+                Person.objects.active().exclude(person_name__in=settings.IGNORED_NAMES)
                 .annotate(num_faces=Count('face_declared'))
                 .order_by('-num_faces', 'person_name')
                 .values('person_name', 'num_faces')
@@ -424,7 +529,7 @@ class PersonListView(APIView):
             if cached_body is not None:
                 return HttpResponse(cached_body, content_type='application/json')
 
-            people_qs = filter_people_by_user_access(Person.objects.all(), request.user)
+            people_qs = filter_people_by_user_access(Person.objects.active(), request.user)
             people = (
                 people_qs
                 .annotate(num_faces=Count('face_declared'))
@@ -491,7 +596,8 @@ class PersonListView(APIView):
             if cached_body is not None:
                 return HttpResponse(cached_body, content_type='application/json')
 
-        people_qs = filter_people_by_user_access(Person.objects.all(), request.user, search=search_term)
+        # .active(): a person hidden for removal (merged away) isn't listed.
+        people_qs = filter_people_by_user_access(Person.objects.active(), request.user, search=search_term)
         if search_term:
             people_qs = people_qs.filter(person_name__icontains=search_term)
 
@@ -1328,7 +1434,10 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
             identity = Person.objects.get(id=name_key)
         except:
             return err_404("Desired declared name key is not a key found in the database.")
-            
+        if identity.remove_after is not None:
+            return HttpResponse(json.dumps({'success': False, 'error': HIDDEN_PERSON_MESSAGE}),
+                                content_type='application/json', status=409)
+
         # Update the face object fields accordingly
         face.associate_person(name_key)
 
@@ -1373,7 +1482,10 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
         person_name = person_name.strip()
         if len(person_name) > Person._meta.get_field('person_name').max_length:
             return bad_request("That name is too long.")
-        if Person.objects.filter(person_name__iexact=person_name).exists():
+        # A person hidden for removal (merged away, or emptied by an undo)
+        # doesn't hold on to their name; bringing them back is refused
+        # instead if the name's been taken (bulk_faces.unhide_person).
+        if Person.objects.active().filter(person_name__iexact=person_name).exists():
             return bad_request(f'Someone named "{person_name}" already exists.')
 
         new_person = Person(person_name = person_name)
@@ -1394,9 +1506,12 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
             after = Face.objects.filter(id=face.id).values(*bulk_faces.STATE_FIELDS).get()
         entry = bulk_faces.undo_entry(face.id, before, after)
 
+        # new_person: undoing this hides the new person again if it leaves
+        # them with no faces (bulk_faces.restore_faces).
         js = {
             'success': True, 'new_id': new_person.id, 'new_name': person_name,
-            'undo_token': bulk_faces.make_undo_token(request.user.pk, [entry] if entry else []),
+            'undo_token': bulk_faces.make_undo_token(request.user.pk, [entry] if entry else [],
+                                                     extra={'new_person': new_person.id}),
         }
         return HttpResponse(json.dumps(js), content_type='application/json')
 
@@ -1520,9 +1635,12 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
 
         current_person_id = payload['current_person_id']
 
-        if not Person.objects.filter(id=current_person_id).exists():
+        person_row = Person.objects.filter(id=current_person_id).values('remove_after').first()
+        if person_row is None:
             message = f"The 'current_person_id' value does not currently correspond to the ID of a person in the database."
             return _render_error(request, message, 400)
+        if person_row['remove_after'] is not None:
+            return HttpResponse(json.dumps({'error': HIDDEN_PERSON_MESSAGE}), content_type='application/json', status=409)
 
         # The faces must be in the user's collections; current_person_id
         # (who they're being assigned to) is deliberately unrestricted --
@@ -1569,9 +1687,14 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
             return render_404(request, 'request_id, if given, must be a string of 1-64 characters.')
 
         try:
-            bundles = [bulk_faces.read_undo_token(t, request.user.pk) for t in tokens]
+            full = [bulk_faces.read_undo_bundle(t, request.user.pk) for t in tokens]
         except bulk_faces.UndoRefused as e:
             return HttpResponse(json.dumps({'error': e.message}), content_type='application/json', status=e.status)
+        if any(b.get('kind') == person_merge.MERGE_KIND for b in full):
+            return HttpResponse(json.dumps({'error': 'A merge is undone with /people/undo_merge/.'}),
+                                content_type='application/json', status=400)
+        bundles = [b['faces'] for b in full]
+        new_people = [b['new_person'] for b in full if b.get('new_person') is not None]
 
         # Collection access can have changed since the bundle was made.
         refused = _faces_outside_user_collections(request, bulk_faces.bundle_face_ids(bundles))
@@ -1583,7 +1706,9 @@ class FaceViewSet(viewsets.ReadOnlyModelViewSet):
             return cached
 
         try:
-            result = bulk_faces.restore_faces(bundles, direction)
+            result = bulk_faces.restore_faces(bundles, direction, new_people=new_people)
+        except bulk_faces.UndoRefused as e:
+            return HttpResponse(json.dumps({'error': e.message}), content_type='application/json', status=e.status)
         except bulk_faces.FacesBusy:
             message = "Some of these faces are being updated by a background job. Try again in a moment."
             return _render_error(request, message, 503)
@@ -3139,6 +3264,7 @@ class WindowedClassificationConfigViewSet(viewsets.ViewSet):
                 confirmed_count=Count('face_declared', filter=Q(face_declared__validated=True))
             )
             .filter(Q(confirmed_count__gte=self.MIN_GALLERY_SIZE) | Q(use_windowed_classification=True))
+            .filter(remove_after__isnull=True)
             .exclude(person_name__in=[settings.BLANK_FACE_NAME] + list(settings.IGNORED_NAMES))
             .order_by('-confirmed_count')
         )
