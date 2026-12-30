@@ -249,6 +249,32 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
   - Deploy needs: `migrate` (0031), gunicorn HUP, Celery worker restart (new task) **and a beat
     restart** (new schedule entry). Tests: `api/tests/test_person_merge.py`,
     `face_manager/tests/test_merge_classifier_cache.py`.
+- **Suggestion slots left over from a face's previous run (2026-12-29, frontend audit B3).**
+  `classify_unassigned()`'s "some candidates pass" branch wrote only as many `poss_identN` slots
+  as passed and never cleared the rest, unlike `_populate_next_best_guesses()` ("nobody passes").
+  A face first classified `[.ignore, Bob, Carol, ...]` and later accepted for Bob alone became
+  `[Bob, Bob, Carol, ...]`: 2,425 prod faces had one person in two slots (growing ~75 a day),
+  and the old copies were stale guesses besides. The "every candidate rejected" branch had the
+  same gap (it left ruled-out people behind `.ignore`). Both now clear the slots they don't fill.
+  No cleanup was run: the weekly full re-classify (`classify_unlabeled_all_weekly`, Mon 01:04)
+  rewrites every unassigned face's slots. Tests: `test_classification.py`
+  `AcceptedMatchClearsLeftoverSlotsTests`. Needs a Celery worker restart.
+- **Geocoding's cheap distance box was too narrow east-west (2026-12-29, frontend audit B1).**
+  `find_nearest_metro`, `find_nearest_named_place` and `_find_nearby_precise_geocode` skipped
+  places by `abs(dlon) > radius_km / 111`, but a degree of longitude is `111*cos(lat)` km, so
+  places due east/west in the outer quarter to third of a radius (US/Europe latitudes) were
+  dropped before their real distance was checked. Now `_surely_farther_than()`: the longitude
+  allowance uses the most poleward latitude the circle reaches, plus 10%, and handles the
+  ±180 meridian. **Existing `GeocodeCache` rows were not recomputed** (the backfill only does
+  new coordinates). A read-only prod check found 979 of 21,996 cached coordinates (3,365
+  photos) would get a different `nearest_metro_name`, 432 of them going from none to a city
+  (243 to Provo); 91 of the 979 are hand-corrected (`metro_override`) and 187 validated as-is,
+  which a recompute should skip. Whether to recompute is the user's call. Tests:
+  `test_geocoding.py` `EastWestSearchBoxTests`. Needs gunicorn HUP + Celery worker restart.
+- **Person edits (2026-12-29, frontend audit L24/L26).** `rename` checks the name
+  case-insensitively, like `face_to_new_person` (changing the case of your own name is fine),
+  and `rename`/`set_birth_date`/`toggle_further_unlikely` clear the 25 s people-list cache on
+  commit (`person_merge.clear_person_list_cache`), as a merge does.
 - **Session status snapshot (2026-11-09/10) -- several threads in progress at once, noted here so
   they're not lost.** Search "box clamping without kps consistency" and "centroid check, not
   per-point" for the full write-ups behind the constraint-related items below.

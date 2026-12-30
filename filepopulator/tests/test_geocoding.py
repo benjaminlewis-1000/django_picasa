@@ -113,6 +113,80 @@ class FindNearestMetroTests(unittest.TestCase):
         self.assertIsNone(distance_km)
 
 
+class EastWestSearchBoxTests(unittest.TestCase):
+    """dev_facewire AUDIT.md B1 (2026-12-29): the cheap box test before the
+    real distance used 111km per degree for longitude too, so away from the
+    equator places due east/west in the outer part of a radius were
+    dropped without their real distance ever being checked."""
+
+    @staticmethod
+    def _place(name, lat, lon, population=100000):
+        return {'name': name, 'lat': lat, 'lon': lon, 'population': population,
+                'country_code': 'FR', 'admin1_code': ''}
+
+    @staticmethod
+    def _offset(lat, lon, km, bearing_deg):
+        """The point km away from (lat, lon) along bearing_deg."""
+        import math
+        r = 6371.0
+        d = km / r
+        phi1, lam1, theta = math.radians(lat), math.radians(lon), math.radians(bearing_deg)
+        phi2 = math.asin(math.sin(phi1) * math.cos(d) + math.cos(phi1) * math.sin(d) * math.cos(theta))
+        lam2 = lam1 + math.atan2(math.sin(theta) * math.sin(d) * math.cos(phi1),
+                                 math.cos(d) - math.sin(phi1) * math.sin(phi2))
+        return math.degrees(phi2), (math.degrees(lam2) + 540) % 360 - 180
+
+    def test_a_city_70km_due_east_at_45N_is_found(self):
+        from filepopulator import geocode
+        lat, lon = 45.0, 5.0
+        plat, plon = self._offset(lat, lon, 70, 90)
+        with mock.patch.object(geocode, '_load_major_places', return_value=[self._place('East City', plat, plon)]):
+            name, dist = geocode.find_nearest_metro(lat, lon)
+        # 70km is inside the 80km band; the old box allowed only 0.72 deg of
+        # longitude and this city is 0.89 deg away.
+        self.assertEqual(name, 'East City')
+        self.assertAlmostEqual(dist, 70, delta=0.5)
+
+    def test_nearest_named_place_and_reuse_search_too(self):
+        from filepopulator import geocode
+        lat, lon = 60.0, 10.0
+        plat, plon = self._offset(lat, lon, 150, 270)  # 150km due west at 60N
+        with mock.patch.object(geocode, '_load_major_places', return_value=[self._place('West Town', plat, plon)]):
+            name, _, dist = geocode.find_nearest_named_place(lat, lon)
+        self.assertEqual(name, 'West Town')
+        clat, clon = self._offset(lat, lon, geocode.GEOCODE_REUSE_RADIUS_KM * 0.95, 90)
+        found = geocode._find_nearby_precise_geocode(lat, lon, [(clat, clon, {'locality': 'Next door'})])
+        self.assertEqual(found, {'locality': 'Next door'})
+
+    def test_the_box_never_drops_a_place_inside_the_radius(self):
+        import random
+        from filepopulator.geocode import _surely_farther_than, _haversine_km
+        rng = random.Random(1229)
+        for _ in range(20000):
+            lat = rng.uniform(-80, 80)
+            lon = rng.uniform(-180, 180)
+            radius = rng.choice([1, 25, 50, 80, 200])
+            plat, plon = self._offset(lat, lon, rng.uniform(0, radius * 0.999), rng.uniform(0, 360))
+            self.assertLessEqual(_haversine_km(lat, lon, plat, plon), radius)
+            self.assertFalse(_surely_farther_than(lat, lon, plat, plon, radius), (lat, lon, plat, plon, radius))
+
+    def test_far_north_with_a_wide_radius(self):
+        # A degree of longitude shrinks across the circle itself here, so
+        # the point's own latitude isn't enough; the box allows for the
+        # circle's most poleward latitude (and 10% on top).
+        from filepopulator.geocode import _surely_farther_than, _haversine_km
+        lat, lon = 80.0, 10.0
+        plat, plon = self._offset(lat, lon, 199.8, 76.0)
+        self.assertLessEqual(_haversine_km(lat, lon, plat, plon), 200)
+        self.assertFalse(_surely_farther_than(lat, lon, plat, plon, 200))
+
+    def test_the_box_still_skips_far_places_and_handles_the_180_meridian(self):
+        from filepopulator.geocode import _surely_farther_than
+        self.assertTrue(_surely_farther_than(45.0, 5.0, 45.0, 7.5, 80))   # ~197km east
+        self.assertTrue(_surely_farther_than(45.0, 5.0, 46.0, 5.0, 80))   # ~111km north
+        self.assertFalse(_surely_farther_than(0.0, 179.9, 0.0, -179.9, 25))  # 22km apart across the meridian
+
+
 class FindNearestNamedPlaceTests(unittest.TestCase):
     """find_nearest_named_place() is the last-resort, population-blind
     fallback used when Nominatim has nothing at all - pure/offline, same

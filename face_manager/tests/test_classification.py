@@ -246,6 +246,62 @@ class NextBestGuessesTests(TestCase):
         self.assertNotIn(p_best.id, [face.poss_ident3_id, face.poss_ident4_id, face.poss_ident5_id])
 
 
+@override_settings(MEDIA_ROOT="/tmp/face_manager_test_media")
+class AcceptedMatchClearsLeftoverSlotsTests(NextBestGuessesTests):
+    """dev_facewire AUDIT.md B3 (2026-12-29): when some candidates PASS,
+    classify_unassigned() wrote only that many slots and left the rest
+    from the face's previous run. A face first classified as "nobody
+    passes" ([.ignore, Bob, Carol, ...]) and later accepted for Bob alone
+    became [Bob, Bob, Carol, ...] -- 2,425 prod faces had one person in
+    two slots, growing ~75 a day."""
+
+    # Reuses NextBestGuessesTests' _make_face_with_candidates; its own
+    # tests aren't re-run here.
+    test_next_best_guesses_ranked_by_similarity_descending = None
+    test_capped_at_four_next_best_guesses = None
+    test_negative_similarity_clipped_to_zero_not_rejected_as_invalid_weight = None
+    test_stale_slot_from_an_earlier_run_is_cleared_when_no_longer_filled = None
+    test_ignore_rejected_excludes_the_promoted_candidate_from_next_best_guesses = None
+
+    def _slots(self, face):
+        return [getattr(face, f'poss_ident{i}_id') for i in range(1, 6)]
+
+    def test_an_accepted_match_doesnt_keep_the_previous_runs_guesses(self):
+        threshold = faceAssigner().BUCKET_THRESHOLDS[0]
+        bob = make_person("Bob")
+        carol = make_person("Carol")
+        dave = make_person("Dave")
+        assigner, face = self._make_face_with_candidates({
+            bob: threshold - 0.05, carol: threshold - 0.15, dave: threshold - 0.25,
+        })
+        assigner.classify_unassigned(face)
+        face.refresh_from_db()
+        self.assertEqual(self._slots(face), [assigner.ignore_person_id, bob.id, carol.id, dave.id, None])
+
+        # Bob's gallery grows and he now passes; Carol and Dave still don't.
+        assigner2, _ = self._make_face_with_candidates({
+            bob: min(0.99, threshold + 0.3), carol: threshold - 0.15, dave: threshold - 0.25,
+        })
+        assigner2.classify_unassigned(face)
+        face.refresh_from_db()
+        self.assertEqual(self._slots(face), [bob.id, None, None, None, None])
+        self.assertEqual([face.weight_2, face.weight_3, face.weight_4, face.weight_5], [0.0] * 4)
+
+    def test_every_candidate_rejected_clears_the_other_slots(self):
+        bob = make_person("Bob")
+        carol = make_person("Carol")
+        assigner, face = self._make_face_with_candidates({bob: 0.1, carol: 0.1})
+        face.poss_ident2, face.weight_2 = bob, 0.4
+        face.poss_ident3, face.weight_3 = carol, 0.3
+        face.rejected_fields = [bob.id, carol.id]
+        face.save()
+        assigner.classify_unassigned(face)
+        face.refresh_from_db()
+        # Bob and Carol were both ruled out by a person; they mustn't stay
+        # on as suggestions behind .ignore.
+        self.assertEqual(self._slots(face), [assigner.ignore_person_id, None, None, None, None])
+
+
 class P99ThresholdLookupTests(TestCase):
     """_p99_threshold_for_gallery_size() implements the gallery-size-
     adaptive accept/reject gate (see CLAUDE.md's "Face-classification

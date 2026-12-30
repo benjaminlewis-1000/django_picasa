@@ -590,6 +590,42 @@ class PersonViewSetTests(ApiTestCase):
             person.refresh_from_db()
             self.assertFalse(person.further_images_unlikely)
 
+    def _person(self, name):
+        p = Person.objects.create(person_name=name)
+        p.highlight_img.save("p.jpg", ContentFile(_tiny_jpeg_bytes()), save=True)
+        return p
+
+    def test_rename_name_check_ignores_case(self):
+        # dev_facewire AUDIT.md L24.
+        self._person("Alice")
+        bob = self._person("Bob")
+        resp = self.client.put(f"/api/people/{bob.id}/rename/", {"person_name": "alice"}, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        bob.refresh_from_db()
+        self.assertEqual(bob.person_name, "Bob")
+        # Changing the case of your own name is fine.
+        resp = self.client.put(f"/api/people/{bob.id}/rename/", {"person_name": "BOB"}, format="json")
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        bob.refresh_from_db()
+        self.assertEqual(bob.person_name, "BOB")
+
+    def test_person_edits_clear_the_people_list_cache(self):
+        # dev_facewire AUDIT.md L26: a re-read within the 25s cache used to
+        # show the old name/birthday/setting.
+        from django.core.cache import cache
+        p = self._person("Cached")
+        edits = [
+            ("rename", {"person_name": "Cached Two"}),
+            ("set_birth_date", {"birth_date": "1990-01-02"}),
+            ("toggle_further_unlikely", {"value": True}),
+        ]
+        for action, body in edits:
+            cache.set('person_list:v1:all:0:100', 'stale body')
+            with self.captureOnCommitCallbacks(execute=True):
+                resp = self.client.put(f"/api/people/{p.id}/{action}/", body, format="json")
+            self.assertEqual(resp.status_code, status.HTTP_200_OK, action)
+            self.assertIsNone(cache.get('person_list:v1:all:0:100'), action)
+
     def test_further_unlikely_value_must_be_a_boolean(self):
         person = Person.objects.create(person_name="Strict")
         person.highlight_img.save("p.jpg", ContentFile(_tiny_jpeg_bytes()), save=True)

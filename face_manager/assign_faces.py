@@ -1269,6 +1269,11 @@ class faceAssigner():
             # self.num_likely_people), a size-0 array here would make
             # np.max()/np.argmax() in the "no match" branch below raise
             # ValueError on an empty reduction.
+            # Slots 2-5 are cleared too: anything left there from an
+            # earlier run is someone a human has since ruled out
+            # (dev_facewire AUDIT.md B3).
+            for poss_idx in range(2, Face.NUM_POSSIBLE_IDENTITIES + 1):
+                unassigned_face.remove_poss_ident(poss_idx)
             unassigned_face.set_possible_person(self._cached_person(self.ignore_person_id), 1, 1.0, save=save)
             return
 
@@ -1581,6 +1586,13 @@ class faceAssigner():
                 # print(assign_ids[order_idx], precedence_idx, scores[order_idx])
                 candidate_person = self._cached_person(int(assign_ids[order_idx]))
                 unassigned_face.set_possible_person(candidate_person, precedence_idx + 1, float(scores[order_idx]), save=False)
+            # Clear the slots past the accepted candidates, the same as
+            # _populate_next_best_guesses() does. Left alone, a face whose
+            # earlier run was [.ignore, Bob, Carol, ...] and whose new run
+            # accepts only Bob became [Bob, Bob, Carol, ...]
+            # (dev_facewire AUDIT.md B3: 2,425 prod faces, growing).
+            for poss_idx in range(len(order) + 1, Face.NUM_POSSIBLE_IDENTITIES + 1):
+                unassigned_face.remove_poss_ident(poss_idx)
             if save:
                 unassigned_face.save()
 

@@ -42,6 +42,26 @@ def _haversine_km(lat1, lon1, lat2, lon2):
     return 2 * r * math.asin(math.sqrt(a))
 
 
+def _surely_farther_than(lat, lon, plat, plon, radius_km):
+    """Cheap test, before the real _haversine_km, that (plat, plon) is
+    certainly more than radius_km from (lat, lon). A degree of latitude is
+    ~111km everywhere, but a degree of longitude is only 111*cos(latitude)
+    km: the old test used 111 for both, so places due east or west in the
+    outer quarter to third of the radius (40-47N) were thrown out before the
+    real distance was ever checked (dev_facewire AUDIT.md B1). The
+    longitude allowance uses the most poleward latitude the circle reaches
+    (where a degree is shortest), plus 10%, so this can only ever let too
+    much through, never too little. Handles the +-180 meridian."""
+    dlat_max = radius_km / 111.0
+    if abs(plat - lat) > dlat_max:
+        return True
+    far_lat = min(89.0, abs(lat) + dlat_max)
+    dlon_max = 1.1 * dlat_max / max(math.cos(math.radians(far_lat)), 0.01)
+    dlon = abs(plon - lon) % 360.0
+    dlon = min(dlon, 360.0 - dlon)
+    return dlon > dlon_max
+
+
 def _load_major_places():
     global _major_places_cache
     if _major_places_cache is not None:
@@ -121,12 +141,7 @@ def find_nearest_metro(lat, lon):
     for radius_km in SEARCH_RADIUS_BANDS_KM:
         candidates = []
         for place in places:
-            # Cheap pre-filter before the real haversine calculation: 1
-            # degree of latitude is ~111km everywhere, so this bounding
-            # box can only ever be too permissive, never too strict.
-            if abs(place['lat'] - lat) > radius_km / 111.0:
-                continue
-            if abs(place['lon'] - lon) > radius_km / 111.0:
+            if _surely_farther_than(lat, lon, place['lat'], place['lon'], radius_km):
                 continue
             dist = _haversine_km(lat, lon, place['lat'], place['lon'])
             if dist <= radius_km:
@@ -166,9 +181,7 @@ def find_nearest_named_place(lat, lon, max_radius_km=NAMED_PLACE_FALLBACK_RADIUS
     best = None
     best_dist = None
     for place in places:
-        if abs(place['lat'] - lat) > max_radius_km / 111.0:
-            continue
-        if abs(place['lon'] - lon) > max_radius_km / 111.0:
+        if _surely_farther_than(lat, lon, place['lat'], place['lon'], max_radius_km):
             continue
         dist = _haversine_km(lat, lon, place['lat'], place['lon'])
         if dist <= max_radius_km and (best_dist is None or dist < best_dist):
@@ -444,11 +457,7 @@ def _find_nearby_precise_geocode(lat, lon, candidates, radius_km=GEOCODE_REUSE_R
     best = None
     best_dist = None
     for clat, clon, data in candidates:
-        # Cheap bounding-box pre-filter, same trick find_nearest_metro
-        # uses -- can only ever be too permissive, never too strict.
-        if abs(clat - lat) > radius_km / 111.0:
-            continue
-        if abs(clon - lon) > radius_km / 111.0:
+        if _surely_farther_than(lat, lon, clat, clon, radius_km):
             continue
         dist = _haversine_km(lat, lon, clat, clon)
         if dist <= radius_km and (best_dist is None or dist < best_dist):

@@ -329,6 +329,9 @@ class PersonViewSet(viewsets.GenericViewSet):
 
         person.further_images_unlikely = value
         person.save()
+        # The people list carries this; a re-read within its 25s cache would
+        # otherwise show the old value (dev_facewire AUDIT.md L26).
+        transaction.on_commit(person_merge.clear_person_list_cache)
 
         js = {'success': True, 'further_images_unlikely': value}
         return HttpResponse(json.dumps(js), content_type='application/json')
@@ -349,12 +352,17 @@ class PersonViewSet(viewsets.GenericViewSet):
             return HttpResponse(json.dumps(js), content_type='application/json', status=400)
 
         # People hidden for removal (merged away) don't hold on to their name.
-        if Person.objects.active().filter(person_name=new_name).exclude(pk=person.pk).exists():
+        # Case-insensitive, like creating a person (face_to_new_person) and
+        # bulk_faces.name_taken (dev_facewire AUDIT.md L24): "bob" next to
+        # "Bob" is two sidebar rows nobody can tell apart in the search.
+        # Changing only the case of this person's own name is still fine.
+        if Person.objects.active().filter(person_name__iexact=new_name).exclude(pk=person.pk).exists():
             js = {'success': False, 'error': 'A person with that name already exists.'}
             return HttpResponse(json.dumps(js), content_type='application/json', status=400)
 
         person.person_name = new_name
         person.save()
+        transaction.on_commit(person_merge.clear_person_list_cache)  # AUDIT.md L26
 
         js = {'success': True, 'person_name': person.person_name}
         return HttpResponse(json.dumps(js), content_type='application/json')
@@ -379,6 +387,7 @@ class PersonViewSet(viewsets.GenericViewSet):
                 return HttpResponse(json.dumps(js), content_type='application/json', status=400)
 
         person.save()
+        transaction.on_commit(person_merge.clear_person_list_cache)  # AUDIT.md L26
 
         js = {'success': True, 'birth_date': person.birth_date.isoformat() if person.birth_date else None}
         return HttpResponse(json.dumps(js), content_type='application/json')
