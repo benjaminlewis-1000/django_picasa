@@ -619,6 +619,13 @@ if 'test' in sys.argv[:2]:
 # task tests don't run it -- its own tests turn it on.
 VIDEO_FACE_REPIN_COMPUTE = 'test' not in sys.argv[:2]
 
+# Apply stage (2027-01-01, face_manager/video_repin.py): whether that run
+# also applies each older video's data to its faces right after computing
+# it. Off until a first batch applied with `manage.py repin_video_faces`
+# has been checked; the command applies whatever was computed meanwhile.
+# New videos are always applied as part of extraction.
+VIDEO_FACE_REPIN_APPLY = False
+
 
 # Internationalization
 # https://docs.djangoproject.com/en/2.2/topics/i18n/

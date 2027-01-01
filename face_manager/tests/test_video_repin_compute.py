@@ -248,7 +248,7 @@ class RepinComputeTests(TestCase):
             tasks.process_video_faces(max_runtime_seconds=3600)
         a.refresh_from_db()
         self.assertEqual(a.face_data_version, vfd.FACE_DATA_VERSION)
-        ext.process_video.assert_not_called()
+        ext.extract_video.assert_not_called()
 
     def test_task_skips_compute_when_switched_off_or_targeted(self):
         a = self._video(faces=1)
@@ -258,7 +258,7 @@ class RepinComputeTests(TestCase):
             tasks.process_video_faces(max_runtime_seconds=3600)
         ext.compute_and_save_face_data.assert_not_called()
         new = self._video(processed=False)
-        ext.process_video.return_value = []
+        ext.extract_video.return_value = []
         with patch('video_face_pipeline.VideoFaceExtractor', return_value=ext):
             tasks.process_video_faces(video_ids=[new.id])
         ext.compute_and_save_face_data.assert_not_called()
@@ -275,10 +275,11 @@ class RepinComputeTests(TestCase):
             order.append(('new', video.id))
             return []
 
-        ext.process_video.side_effect = process
+        ext.extract_video.side_effect = process
         with patch('video_face_pipeline.VideoFaceExtractor', return_value=ext):
             tasks.process_video_faces(max_runtime_seconds=3600)
-        # The new video is processed, then it joins the compute queue too.
+        # The new video is processed, then it joins the compute queue too
+        # (only because the mocked extract_video saved no data).
         self.assertEqual(order, [('new', new.id), ('compute', old.id), ('compute', new.id)])
 
 

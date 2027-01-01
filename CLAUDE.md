@@ -50,10 +50,10 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
     - Video faces duplicating each other in the same frame: prevented at extraction and cleaned
       up 2026-12-23 (`dedupe_video_face_copies` now matches same-frame overlapping copies; sets
       with conflicting names are left for a person).
-    - **Re-pin every older video face (2026-12-23/24): compute stage built and running; apply
-      stage not built.** Re-run extraction and reconcile onto the existing faces, keeping human
-      decisions, instead of more one-off fixes. Decisions made: unclear new faces and two-way
-      matches go to the user; faceless videos run last.
+    - **Re-pin every older video face (2026-12-23/24, apply stage 2027-01-01): compute stage
+      running; apply stage built, backlog not yet applied.** Re-run extraction and reconcile
+      onto the existing faces, keeping human decisions, instead of more one-off fixes. Faceless
+      videos run last.
       - **Compute stage** (`VideoFaceExtractor.compute_video_face_data`): everything expensive,
         in one pass -- decode, detect, track, each track's best 2 frames redetected with
         insightface + facenet + LVFace-B embeddings, the clear-thumbnail check and the 200px
@@ -80,9 +80,34 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
         version, or re-pin `PINNED_COMPUTE_CODE_FINGERPRINT` if the output can't change. Model
         files / library / ffmpeg versions are recorded in each file and in `environment.json`;
         a change raises one ApplicationError.
-      - **Not yet (Part B):** new uploads still use the old extraction path (then join the
-        compute queue); switching them to "compute once, create faces from the saved data" gives
-        them LVFace-B and a checked thumbnail at creation.
+      - **Apply stage** (`face_manager/video_repin.py`, rules in its docstring; the user's calls
+        2027-01-01): regroup the saved tracks as extraction does, match each existing face to at
+        most one group (box overlap near its thumbnail time, else embedding), and per group:
+        one label among its faces (a name + unassigned copies -> the name; ignore + unassigned ->
+        ignore) -> keep one face with that label, delete the copies; two different labels (two
+        names, a name and an ignore, two ignore kinds), or a name carried only by a box match
+        whose embedding disagrees -> conflict -> unassigned, for review in the usual places (no
+        new frontend screen); no face -> a new unassigned face. Faces no group matched are left
+        as they are. Kept faces get the group's box/kps/timestamps/embeddings (insightface
+        centroid; LVFace-B mean; S/L cleared) and thumbnail from the saved crop (nothing is
+        decoded); unassigned ones get their suggestions cleared so the hourly classifier
+        proposes someone. No undo snapshots (the user: the nightly DB backups cover it). One
+        transaction per video with its faces locked; re-applying changes nothing.
+        - **New videos use it** (2027-01-01): `_process_new_videos` calls
+          `VideoFaceExtractor.extract_video` = compute + save + apply; the extraction task no
+          longer loads the classifier (the hourly run classifies). The frontend's reprocess
+          (`video_ids`) now reconciles instead of deleting the video's faces.
+          `process_video()`/`_compute_candidate_groups()` etc. are the old path, still used by
+          `redetect_sar_affected_videos`/`improve_video_face_thumbnails` and their tests --
+          remove once the backlog is applied.
+        - **Backlog:** `manage.py repin_video_faces [--video-ids ..] [--limit N] [--dry-run]`
+          applies every computed, not-yet-applied video (`face_pipeline_version` tracks it).
+          `settings.VIDEO_FACE_REPIN_APPLY` (off) makes the re-pin compute queue apply each video
+          right after computing it -- turn on once a first batch has been checked.
+        - Expected from the 2027-01-01 read-only run over the 5,614 computed videos with faces:
+          13,788 groups named, 13,744 ignore, 4,318 unassigned, 1,332 conflicts (2,045 named
+          faces back to unassigned, 20 of them verified), 11,643 new faces; 6,067 duplicate
+          faces deleted; 6,328 old faces unmatched and left alone.
     - **Fixed 2026-12-23: extraction's union step chained different people together.** Two
       tracks joined if either model's clustering grouped them, but the union never checked that
       the tracks weren't on screen at the same time, so it chained through one-sample tracks

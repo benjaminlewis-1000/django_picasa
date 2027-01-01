@@ -1135,6 +1135,69 @@ BOX_AND_THUMBNAIL_FIELDS = [
     'video_thumbnail_frame_seconds', 'face_thumbnail', 'video_geometry_status',
 ]
 
+def set_video_face_geometry(face, box, kps, img_w, img_h, timestamp_seconds=None, det_score=None):
+    """Sets a video face's box, kps, det_score, relative_size and thumbnail
+    time from a detection in an img_w x img_h frame; doesn't save. Resets
+    video_geometry_status to NULL (unchecked) -- a caller that has checked
+    this frame sets it afterwards."""
+    l, t, r, b = box
+    # New geometry hasn't been checked: the hourly sweep re-checks any
+    # face left at NULL (face_manager/video_geometry.py).
+    face.video_geometry_status = None
+    face.box_left = max(1, int(l))
+    face.box_top = max(1, int(t))
+    face.box_right = min(img_w, max(face.box_left + 1, int(r)))
+    face.box_bottom = min(img_h, max(face.box_top + 1, int(b)))
+
+    # kps can legitimately extend beyond the frame bounds -- the
+    # detector's own box/kps regression both extrapolate past what's
+    # actually visible when a face is extremely close to the camera
+    # (confirmed 2026-11-08, real production IntegrityError against
+    # face_kps_within_box_margin: the RAW box/kps are mutually
+    # consistent, but the box above gets clamped to the frame while
+    # kps was left untouched, breaking that consistency). Clamp kps
+    # to the same frame bounds the box is clamped to, so the two stay
+    # consistent with each other -- this never discards a real face,
+    # it only brings an out-of-frame landmark back to the visible
+    # edge, same idea as the box clamp just above.
+    kps_arr = np.asarray(kps, dtype=float).reshape(-1, 2)
+    kps_arr[:, 0] = np.clip(kps_arr[:, 0], 0, img_w)
+    kps_arr[:, 1] = np.clip(kps_arr[:, 1], 0, img_h)
+    face.kps = kps_arr.reshape(-1).tolist()
+    if det_score is not None:
+        face.det_score = float(det_score)
+
+    # Same formula face_extract_encode.py uses for image faces --
+    # min(box_w, box_h) / min(frame_w, frame_h). Never computed here
+    # before (found 2026-11-12: 96% of all relative_size-missing
+    # faces are video-sourced, silently failing any collection's
+    # min_face_relative_size floor and the classification size-nudge
+    # regardless of how good the detection actually is). Computed
+    # from the already-clamped box, so it's always in (0, 1].
+    box_w = face.box_right - face.box_left
+    box_h = face.box_bottom - face.box_top
+    frame_min_dim = min(img_w, img_h)
+    face.relative_size = min(box_w, box_h) / frame_min_dim if frame_min_dim > 0 else 0
+    if timestamp_seconds is not None:
+        face.video_thumbnail_frame_seconds = clamp_to_duration(
+            face.source_video_file, timestamp_seconds, 'video_thumbnail_frame_seconds'
+        )
+
+
+def clamp_to_duration(video_obj, seconds, label):
+    """VideoFaceExtractor._clamp_to_duration() -- see its docstring."""
+    duration = video_obj.duration_seconds
+    if duration is None or seconds <= duration:
+        return seconds
+    settings.LOGGER.warning(
+        "video_face_pipeline: %s timestamp %.2fs exceeds video %s's own "
+        "duration %.2fs (file=%s) -- clamping to duration. This points "
+        "at a real timestamp-computation bug, not expected behavior.",
+        label, seconds, video_obj.id, duration, video_obj.filename,
+    )
+    return duration
+
+
 # When choosing a new face's thumbnail, how many of its group's
 # representative frames to try (largest box first) before searching the
 # video around the best one instead -- bounds the cost for a group whose
@@ -1552,16 +1615,7 @@ class VideoFaceExtractor(object):
         usable (if approximate) timestamp instead of one that points past
         the end of the file, while leaving a clear trail to investigate
         rather than silently masking a real miscalculation."""
-        duration = video_obj.duration_seconds
-        if duration is None or seconds <= duration:
-            return seconds
-        settings.LOGGER.warning(
-            "video_face_pipeline: %s timestamp %.2fs exceeds video %s's own "
-            "duration %.2fs (file=%s) -- clamping to duration. This points "
-            "at a real timestamp-computation bug, not expected behavior.",
-            label, seconds, video_obj.id, duration, video_obj.filename,
-        )
-        return duration
+        return clamp_to_duration(video_obj, seconds, label)
 
     def _set_face_box_and_thumbnail(self, face, frame, box, kps, timestamp_seconds=None, det_score=None,
                                     delete_replaced_thumbnail=True):
@@ -1572,50 +1626,8 @@ class VideoFaceExtractor(object):
         delete it only once its save has actually committed -- deleting
         first left a face pointing at a deleted file whenever the save
         then failed (audit item H2)."""
-        l, t, r, b = box
         img_h, img_w, _ = frame.shape
-        # New geometry hasn't been checked: the hourly sweep re-checks any
-        # face left at NULL (face_manager/video_geometry.py). A caller that
-        # has already checked this frame sets the status after this call.
-        face.video_geometry_status = None
-        face.box_left = max(1, int(l))
-        face.box_top = max(1, int(t))
-        face.box_right = min(img_w, max(face.box_left + 1, int(r)))
-        face.box_bottom = min(img_h, max(face.box_top + 1, int(b)))
-
-        # kps can legitimately extend beyond the frame bounds -- the
-        # detector's own box/kps regression both extrapolate past what's
-        # actually visible when a face is extremely close to the camera
-        # (confirmed 2026-11-08, real production IntegrityError against
-        # face_kps_within_box_margin: the RAW box/kps are mutually
-        # consistent, but the box above gets clamped to the frame while
-        # kps was left untouched, breaking that consistency). Clamp kps
-        # to the same frame bounds the box is clamped to, so the two stay
-        # consistent with each other -- this never discards a real face,
-        # it only brings an out-of-frame landmark back to the visible
-        # edge, same idea as the box clamp just above.
-        kps_arr = np.asarray(kps, dtype=float).reshape(-1, 2)
-        kps_arr[:, 0] = np.clip(kps_arr[:, 0], 0, img_w)
-        kps_arr[:, 1] = np.clip(kps_arr[:, 1], 0, img_h)
-        face.kps = kps_arr.reshape(-1).tolist()
-        if det_score is not None:
-            face.det_score = float(det_score)
-
-        # Same formula face_extract_encode.py uses for image faces --
-        # min(box_w, box_h) / min(frame_w, frame_h). Never computed here
-        # before (found 2026-11-12: 96% of all relative_size-missing
-        # faces are video-sourced, silently failing any collection's
-        # min_face_relative_size floor and the classification size-nudge
-        # regardless of how good the detection actually is). Computed
-        # from the already-clamped box, so it's always in (0, 1].
-        box_w = face.box_right - face.box_left
-        box_h = face.box_bottom - face.box_top
-        frame_min_dim = min(img_w, img_h)
-        face.relative_size = min(box_w, box_h) / frame_min_dim if frame_min_dim > 0 else 0
-        if timestamp_seconds is not None:
-            face.video_thumbnail_frame_seconds = self._clamp_to_duration(
-                face.source_video_file, timestamp_seconds, 'video_thumbnail_frame_seconds'
-            )
+        set_video_face_geometry(face, box, kps, img_w, img_h, timestamp_seconds, det_score)
 
         # This is called a second time, on the same already-saved `face`,
         # by _classify_and_pick_thumbnail() when a confident gallery match
@@ -2052,8 +2064,29 @@ class VideoFaceExtractor(object):
         video_face_data.save_video_face_data(video_obj, meta, arrays, crops)
         return meta
 
+    def extract_video(self, video_obj: VideoFile, progress_cb=None):
+        """The video face pipeline for one video: compute and save its face
+        data, then make its Face rows from that data
+        (face_manager/video_repin.py) -- new faces for a new video; for a
+        video that already has faces, they're reconciled, keeping names.
+        Classification is left to the hourly classifier (the new faces
+        have no suggestions yet). Returns video_repin's result dict and
+        sets flagged_face_ids (faces whose video couldn't be searched for
+        a clear thumbnail) for the caller's alert."""
+        from face_manager import video_repin
+        self.compute_and_save_face_data(video_obj, progress_cb=progress_cb)
+        if progress_cb is not None:
+            progress_cb('apply_face_data')
+        result = video_repin.apply_video_face_data(video_obj)
+        self.flagged_face_ids = result['failed_face_ids']
+        return result
+
     def process_video(self, video_obj: VideoFile, progress_cb=None):
-        """Runs the full pipeline for one VideoFile and creates one Face
+        """The previous extraction path, replaced by extract_video() for
+        new videos on 2027-01-01 and kept until the re-pin backlog is
+        applied (redetect_sar_affected_videos and
+        improve_video_face_thumbnails still use its pieces). Runs the full
+        pipeline for one VideoFile and creates one Face
         row per final union-merge group. Returns the list of created
         Face objects. progress_cb -- see _compute_candidate_groups()'s
         own docstring."""

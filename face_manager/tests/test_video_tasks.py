@@ -56,7 +56,7 @@ class ProcessVideoFacesFailureTrackingTests(TestCase):
     def test_failure_sets_tracking_fields_and_still_marks_processed(self):
         from face_manager.tasks import process_video_faces
         with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
-            MockExtractor.return_value.process_video.side_effect = RuntimeError("boom")
+            MockExtractor.return_value.extract_video.side_effect = RuntimeError("boom")
             process_video_faces()
         self.video.refresh_from_db()
         self.assertTrue(self.video.isProcessed)
@@ -73,7 +73,7 @@ class ProcessVideoFacesFailureTrackingTests(TestCase):
         ApplicationError.objects.create(source='face_manager.tasks.process_video_faces',
                                         message='earlier failure', related_video_id=self.video.id)
         with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
-            MockExtractor.return_value.process_video.return_value = []
+            MockExtractor.return_value.extract_video.return_value = []
             MockExtractor.return_value.flagged_face_ids = [111, 222]
             process_video_faces()
         self.assertTrue(ApplicationError.objects.get(message='earlier failure').dismissed)
@@ -85,7 +85,7 @@ class ProcessVideoFacesFailureTrackingTests(TestCase):
     def test_success_leaves_tracking_fields_unset(self):
         from face_manager.tasks import process_video_faces
         with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
-            MockExtractor.return_value.process_video.return_value = []
+            MockExtractor.return_value.extract_video.return_value = []
             process_video_faces()
         self.video.refresh_from_db()
         self.assertTrue(self.video.isProcessed)
@@ -103,7 +103,7 @@ class ProcessVideoFacesFailureTrackingTests(TestCase):
         # again once resources free up.
         from face_manager.tasks import process_video_faces, _VideoProcessingTimeout
         with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
-            MockExtractor.return_value.process_video.side_effect = _VideoProcessingTimeout("Video processing exceeded 1800s")
+            MockExtractor.return_value.extract_video.side_effect = _VideoProcessingTimeout("Video processing exceeded 1800s")
             process_video_faces()
         self.video.refresh_from_db()
         self.assertFalse(self.video.isProcessed)
@@ -118,7 +118,7 @@ class ProcessVideoFacesFailureTrackingTests(TestCase):
         # that, per the user's explicit request.
         from face_manager.tasks import process_video_faces, _VideoProcessingTimeout, MAX_VIDEO_TIMEOUT_RETRIES
         with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
-            MockExtractor.return_value.process_video.side_effect = _VideoProcessingTimeout("boom")
+            MockExtractor.return_value.extract_video.side_effect = _VideoProcessingTimeout("boom")
             for _ in range(MAX_VIDEO_TIMEOUT_RETRIES - 1):
                 process_video_faces()
                 self.video.refresh_from_db()
@@ -141,7 +141,7 @@ class ProcessVideoFacesFailureTrackingTests(TestCase):
         self.video.face_extraction_timeout_count = 3
         self.video.save()
         with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
-            MockExtractor.return_value.process_video.return_value = []
+            MockExtractor.return_value.extract_video.return_value = []
             process_video_faces()
         self.video.refresh_from_db()
         self.assertEqual(self.video.face_extraction_timeout_count, 0)
@@ -150,7 +150,7 @@ class ProcessVideoFacesFailureTrackingTests(TestCase):
         from common.models import ApplicationError
         from face_manager.tasks import process_video_faces
         with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
-            MockExtractor.return_value.process_video.side_effect = RuntimeError("boom")
+            MockExtractor.return_value.extract_video.side_effect = RuntimeError("boom")
             process_video_faces()
         error = ApplicationError.objects.get()
         self.assertEqual(error.source, 'face_manager.tasks.process_video_faces')
@@ -161,7 +161,7 @@ class ProcessVideoFacesFailureTrackingTests(TestCase):
         from common.models import ApplicationError
         from face_manager.tasks import process_video_faces, _VideoProcessingTimeout, MAX_VIDEO_TIMEOUT_RETRIES
         with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
-            MockExtractor.return_value.process_video.side_effect = _VideoProcessingTimeout("boom")
+            MockExtractor.return_value.extract_video.side_effect = _VideoProcessingTimeout("boom")
             for _ in range(MAX_VIDEO_TIMEOUT_RETRIES):
                 process_video_faces()
                 self.video.refresh_from_db()
@@ -422,7 +422,7 @@ class ProcessVideoFacesTimeoutStateWiringTests(TestCase):
             return []
 
         with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
-            MockExtractor.return_value.process_video.side_effect = fake_process_video
+            MockExtractor.return_value.extract_video.side_effect = fake_process_video
             process_video_faces()
 
         self.assertEqual(captured['state']['duration_seconds'], 123.0)
@@ -436,9 +436,9 @@ class ProcessVideoFacesVideoIdsScopingTests(TestCase):
     triggered reprocess path (api.views.VideoFaceExtractionViewSet).
     Unlike the normal isProcessed=False backlog, this always forces a
     redo of exactly the named videos, regardless of their current
-    isProcessed/face_extraction_failed state, and clears out any
-    existing Face rows (with their thumbnails) first so a reprocess
-    never leaves stale+fresh Face rows coexisting."""
+    isProcessed/face_extraction_failed state. Existing Face rows are kept:
+    extract_video() reconciles them with the recomputed data
+    (face_manager/video_repin.py) instead of adding a second set."""
 
     def setUp(self):
         from filepopulator.models import Directory, VideoFile
@@ -457,10 +457,10 @@ class ProcessVideoFacesVideoIdsScopingTests(TestCase):
     def test_targeted_video_is_reprocessed_despite_already_processed(self):
         from face_manager.tasks import process_video_faces
         with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
-            MockExtractor.return_value.process_video.return_value = []
+            MockExtractor.return_value.extract_video.return_value = []
             process_video_faces(video_ids=[self.already_processed.id])
         self.already_processed.refresh_from_db()
-        MockExtractor.return_value.process_video.assert_called_once()
+        MockExtractor.return_value.extract_video.assert_called_once()
         self.assertTrue(self.already_processed.isProcessed)
         self.assertFalse(self.already_processed.face_extraction_failed)
         self.assertIsNone(self.already_processed.face_extraction_error)
@@ -469,13 +469,13 @@ class ProcessVideoFacesVideoIdsScopingTests(TestCase):
     def test_other_videos_are_not_touched(self):
         from face_manager.tasks import process_video_faces
         with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
-            MockExtractor.return_value.process_video.return_value = []
+            MockExtractor.return_value.extract_video.return_value = []
             process_video_faces(video_ids=[self.already_processed.id])
-        self.assertEqual(MockExtractor.return_value.process_video.call_count, 1)
-        call_arg = MockExtractor.return_value.process_video.call_args[0][0]
+        self.assertEqual(MockExtractor.return_value.extract_video.call_count, 1)
+        call_arg = MockExtractor.return_value.extract_video.call_args[0][0]
         self.assertEqual(call_arg.id, self.already_processed.id)
 
-    def test_existing_face_rows_and_thumbnails_are_deleted_before_reprocessing(self):
+    def test_existing_face_rows_are_kept_for_reconciling(self):
         from face_manager.models import Face
         from face_manager.tasks import process_video_faces
         from django.core.files.base import ContentFile
@@ -490,8 +490,8 @@ class ProcessVideoFacesVideoIdsScopingTests(TestCase):
         self.assertTrue(os.path.exists(thumb_path))
 
         with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
-            MockExtractor.return_value.process_video.return_value = []
+            MockExtractor.return_value.extract_video.return_value = []
             process_video_faces(video_ids=[self.already_processed.id])
 
-        self.assertFalse(Face.objects.filter(pk=face.pk).exists())
-        self.assertFalse(os.path.exists(thumb_path))
+        self.assertTrue(Face.objects.filter(pk=face.pk).exists())
+        self.assertTrue(os.path.exists(thumb_path))

@@ -157,7 +157,7 @@ class ProcessVideoAllOrNothingTests(TestCase):
 
 class ProcessVideoFacesRetryTests(TestCase):
     """process_video_faces() end to end with the extractor mocked: the
-    mock's process_video creates a real Face row, then (first run) times
+    mock's extract_video creates a real Face row, then (first run) times
     out -- exactly what used to leave a copy behind."""
 
     def setUp(self):
@@ -187,7 +187,7 @@ class ProcessVideoFacesRetryTests(TestCase):
             return [self._make_face()]
 
         with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
-            MockExtractor.return_value.process_video.side_effect = times_out
+            MockExtractor.return_value.extract_video.side_effect = times_out
             process_video_faces()
         self.video.refresh_from_db()
         self.assertFalse(self.video.isProcessed)
@@ -195,31 +195,27 @@ class ProcessVideoFacesRetryTests(TestCase):
         self.assertEqual(Face.objects.filter(source_video_file=self.video).count(), 0)
 
         with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
-            MockExtractor.return_value.process_video.side_effect = succeeds
+            MockExtractor.return_value.extract_video.side_effect = succeeds
             process_video_faces()
         self.video.refresh_from_db()
         self.assertTrue(self.video.isProcessed)
         self.assertEqual(self.video.face_extraction_timeout_count, 0)
         self.assertEqual(Face.objects.filter(source_video_file=self.video).count(), 1)
 
-    def test_classifier_is_loaded_before_the_per_video_timer_starts(self):
+    def test_extraction_no_longer_loads_the_classifier(self):
+        # New video faces are left for the hourly classifier
+        # (VideoFaceExtractor.extract_video), so the ~400s gallery load
+        # that used to precede the first video's timer is gone.
         from face_manager.tasks import process_video_faces
-        order = []
-        real_setitimer = __import__('signal').setitimer
-
-        def record_setitimer(which, seconds, interval=0.0):
-            if seconds:
-                order.append('timer armed')
-            return real_setitimer(which, 0, 0)  # never actually fire in a test
-
-        with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor, \
-             patch('face_manager.tasks.signal.setitimer', side_effect=record_setitimer):
+        loaded = []
+        with patch('video_face_pipeline.VideoFaceExtractor') as MockExtractor:
             type(MockExtractor.return_value).face_assigner = PropertyMock(
-                side_effect=lambda: order.append('classifier loaded'),
+                side_effect=lambda: loaded.append(True),
             )
-            MockExtractor.return_value.process_video.return_value = []
+            MockExtractor.return_value.extract_video.return_value = {'counts': {}}
             process_video_faces()
-        self.assertEqual(order[:2], ['classifier loaded', 'timer armed'])
+        MockExtractor.return_value.extract_video.assert_called_once()
+        self.assertEqual(loaded, [])
 
 
 @override_settings(MEDIA_ROOT=MEDIA)

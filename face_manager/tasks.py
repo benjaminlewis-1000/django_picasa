@@ -320,12 +320,10 @@ def process_video_faces(max_runtime_seconds=None, video_ids=None):
     (an on-demand, frontend-triggered reprocess -- see
     api.views.VideoFaceExtractionViewSet) instead of the normal
     isProcessed=False backlog, and FORCES a redo regardless of current
-    isProcessed/face_extraction_failed state: each named video's
-    existing Face rows (if any) are deleted first (per-instance, not a
-    bulk queryset delete, so thumbnail files get cleaned up -- same
-    reasoning as ImageFile.delete()'s own fix elsewhere in this
-    codebase), and its failure/timeout bookkeeping is reset, before
-    reprocessing. max_runtime_seconds still applies the same way."""
+    isProcessed/face_extraction_failed state: the video's face data is
+    recomputed and its existing faces reconciled with it (names kept --
+    face_manager/video_repin.py), after its failure/timeout bookkeeping is
+    reset. max_runtime_seconds still applies the same way."""
     with advisory_lock('face_manager.video_face_extraction') as acquired:
         if not acquired:
             settings.LOGGER.debug("Video face extraction is locked, exiting.")
@@ -335,8 +333,7 @@ def process_video_faces(max_runtime_seconds=None, video_ids=None):
         if video_ids:
             targeted = VideoFile.objects.filter(id__in=video_ids)
             for video in targeted:
-                for face in video.face_set.all():
-                    face.delete()
+                # Existing faces stay: extraction reconciles with them.
                 video.face_extraction_failed = False
                 video.face_extraction_error = None
                 video.face_extraction_timeout_count = 0
@@ -352,13 +349,8 @@ def process_video_faces(max_runtime_seconds=None, video_ids=None):
 
         from video_face_pipeline import VideoFaceExtractor
         extractor = VideoFaceExtractor()
-        # Load the classifier's gallery now, before any per-video timer is
-        # armed. It used to load lazily, on the first video's first face
-        # -- up to ~400s on a stale cache, counted against that one
-        # video's budget, after its first face was already saved (audit
-        # item S1). Not needed when only re-pin compute runs.
-        if has_new:
-            extractor.face_assigner
+        # No classifier here any more: new video faces are left unassigned
+        # with no suggestion, for the hourly classifier (extract_video).
         start_time = time.time()
         _process_new_videos(extractor, unprocessed if has_new else [], start_time, max_runtime_seconds)
         if repin:
@@ -488,12 +480,32 @@ def _run_repin_compute(extractor, start_time, max_runtime_seconds):
         settings.LOGGER.info(
             f"re-pin compute: video {video.id} saved ({meta['n_tracks']} tracks, {meta['n_reps']} frames, "
             f"{meta['compute_seconds']:.0f}s for {video.duration_seconds or 0:.0f}s of video)")
+        if getattr(settings, 'VIDEO_FACE_REPIN_APPLY', False):
+            _apply_repin(video)
     settings.LOGGER.info(
         f're-pin compute: {saved} video(s) saved this run, {_repin_compute_queue().count()} left')
 
 
+def _apply_repin(video):
+    """Apply a just-computed video's face data to its faces. A failure is
+    alerted and left for the repin_video_faces command; the saved data
+    stands."""
+    from face_manager import video_repin
+    try:
+        result = video_repin.apply_video_face_data(video)
+    except Exception as exc:
+        settings.LOGGER.error(f're-pin apply failed for {video.filename}', exc_info=True)
+        log_error('face_manager.tasks.process_video_faces.repin_apply',
+                  f'{video.filename}: {type(exc).__name__}: {exc}. Retry with: manage.py '
+                  f'repin_video_faces --video-ids {video.id}', related_video_id=video.id)
+        return
+    settings.LOGGER.info(f're-pin apply: {video_repin.describe(result)}')
+
+
 def _process_new_videos(extractor, unprocessed, start_time, max_runtime_seconds):
-    """New videos (isProcessed=False): one Face row per group, as before."""
+    """New videos (isProcessed=False): compute and save face data, then
+    make the Face rows from it (VideoFaceExtractor.extract_video)."""
+    from face_manager import video_face_data as vfd
     for video in unprocessed:
         if max_runtime_seconds is not None and (time.time() - start_time) >= max_runtime_seconds:
             settings.LOGGER.debug(
@@ -520,7 +532,7 @@ def _process_new_videos(extractor, unprocessed, start_time, max_runtime_seconds)
                 # was committed as it was saved, and a timeout left
                 # isProcessed=False with those faces still in place.
                 with transaction.atomic():
-                    faces = extractor.process_video(video, progress_cb=_make_progress_callback())
+                    result = extractor.extract_video(video, progress_cb=_make_progress_callback())
                     # Timer off before the bookkeeping, so it can't fire
                     # between the faces and the processed mark.
                     signal.setitimer(signal.ITIMER_REAL, 0, 0)
@@ -582,6 +594,12 @@ def _process_new_videos(extractor, unprocessed, start_time, max_runtime_seconds)
                 )
             video.save()
             continue
+        except (vfd.FaceDataRootMissing, vfd.ComputeEnvironmentError) as exc:
+            # Every video would hit this (the data folder isn't mounted, a
+            # model is missing): stop, leaving the video to retry.
+            log_error('face_manager.tasks.process_video_faces',
+                      f'Video face extraction stopped: {exc}', related_video_id=video.id)
+            break
         except Exception as exc:
             settings.LOGGER.error(
                 f"Video face extraction failed for {video.filename}", exc_info=True
@@ -607,7 +625,8 @@ def _process_new_videos(extractor, unprocessed, start_time, max_runtime_seconds)
         # isProcessed and the timeout-count reset were saved together
         # with the faces, inside the transaction above.
         settings.LOGGER.debug(
-            f"Video face extraction: {video.filename} -> {len(faces)} face group(s)."
+            f"Video face extraction: {video.filename} -> "
+            f"{sum(result['counts'].values()) if isinstance(result, dict) else '?'} face group(s)."
         )
 
         # A prior failure/timeout-giveup for this exact video is no
