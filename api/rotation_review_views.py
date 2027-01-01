@@ -17,24 +17,35 @@
 # that dispatch ever misses. See CLAUDE.md's 2026-11-03/11-05/11-06
 # orientation-detection write-up.
 
+import json
 import re
 
 from django.conf import settings
+from django.core import signing
+from django.db import transaction
 from django.db.models import Count, Q
 from django.db.models.expressions import RawSQL
+from django.http import HttpResponse
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 import common
+from api import bulk_faces
 from api.mobile_views import _clamped_limit
+from api.views import _bad_request_id, _cached_reply, _reply_and_remember
 from common.task_by_name import TaskByName
 from face_manager.models import Face
-from filepopulator.models import ImageFile
+from filepopulator.models import ROTATION_REVIEW_FIELDS, ImageFile
 
 # By name, not imported from face_manager.tasks: importing that module loads
 # the ML stack into every web worker (see common/task_by_name.py).
 correct_image_rotation_ids_task = TaskByName('face_manager.correct_image_rotation_ids')
+
+# Undo tokens for rotation-review commits (RotationReviewRestoreView). Their
+# own salt, so a face undo token is refused here and the other way round.
+ROTATION_UNDO_SALT = 'api.rotation_review.undo'
+ROTATION_UNDO_VERSION = 1
 
 # A seed is only ever used inside a parameterized RawSQL value, never
 # string-formatted into the SQL itself -- this whitelist is just to keep
@@ -178,12 +189,64 @@ class RotationReviewListView(APIView):
         return Response({'count': total, 'results': results, 'next_after': next_after})
 
 
+def _signed_undo(user_pk, entries):
+    """The undo_token for a commit's entries ([image_id, before, after] per
+    image it changed, before/after holding ROTATION_REVIEW_FIELDS), or None
+    if it changed nothing. Signed like api/bulk_faces.py's face bundles, with
+    a salt of its own so neither restore endpoint takes the other's."""
+    if not entries:
+        return None
+    return signing.dumps({'v': ROTATION_UNDO_VERSION, 'user': user_pk, 'images': entries},
+                         salt=ROTATION_UNDO_SALT, compress=True)
+
+
+def _read_undo(token, user_pk):
+    """The entries of a token made by _signed_undo for this user. Raises
+    bulk_faces.UndoRefused if it's expired, altered, or someone else's."""
+    try:
+        data = signing.loads(token, salt=ROTATION_UNDO_SALT, max_age=bulk_faces.UNDO_MAX_AGE)
+    except signing.SignatureExpired:
+        raise bulk_faces.UndoRefused('That action is more than a day old, so it can no longer be undone.')
+    except signing.BadSignature:
+        raise bulk_faces.UndoRefused("The undo information for that action isn't valid.")
+    if not isinstance(data, dict) or data.get('v') != ROTATION_UNDO_VERSION or not isinstance(data.get('images'), list):
+        raise bulk_faces.UndoRefused("The undo information for that action isn't valid.")
+    if data.get('user') != user_pk:
+        raise bulk_faces.UndoRefused('That action was made by someone else.', status=403)
+    return data['images']
+
+
+def _dispatch_face_moves(image_ids):
+    """Once this transaction commits, start the on-demand job for the images
+    whose faces are no longer in the rotation the image is shown at."""
+    if not image_ids:
+        return
+
+    def dispatch():
+        pending = [image.id for image in ImageFile.objects.filter(id__in=image_ids).order_by('id')
+                   if image.face_rotation_pending]
+        if pending:
+            correct_image_rotation_ids_task.delay(pending)
+    transaction.on_commit(dispatch)
+
+
+def _error_reply(message, status_code):
+    return HttpResponse(json.dumps({'error': message}), content_type='application/json', status=status_code)
+
+
+def _reply(kind, request, request_id, result):
+    """The reply, remembered under request_id (api/views.py's reply cache) so
+    a retry gets it back instead of running again."""
+    _reply_and_remember(kind, request, request_id, result)
+    return Response(result)
+
+
 class RotationReviewBulkActionView(APIView):
     """Bulk-resolve a batch of images -- not restricted to ones the audit
     actually FLAGGED: a human can confirm a rotation the audit never
     detected at all (no faces to measure from, a wrong/missed proposal),
-    as long as it hasn't already been baked in (rotation_correction_
-    applied=False) -- see rotation_signal_source.HUMAN.
+    as long as it isn't already confirmed with its correction applied --
+    see rotation_signal_source.HUMAN.
 
       - `confirm`: [{"id": int, "direction": str}, ...] -- `direction` is
         the human's FINAL chosen correction (always explicit, even if it
@@ -209,8 +272,15 @@ class RotationReviewBulkActionView(APIView):
         all, whether or not the audit ever proposed otherwise).
 
     Either action is rejected per-id (reported in `rejected`, never a
-    silent no-op) once rotation_correction_applied=True for that image --
-    re-correcting an already-corrected image isn't supported yet.
+    silent no-op) for an image already CONFIRMED with its correction
+    applied -- changing a finished correction isn't offered. An image
+    whose confirm was undone is fine, even while its faces are still on
+    their way back (the job moves them to wherever the image ends up).
+
+    The reply carries `undo_token` (null if nothing changed): what
+    RotationReviewRestoreView needs to undo or redo this commit.
+    `request_id` (optional): a retry with the same one gets the first
+    reply back rather than running again.
     """
 
     permission_classes = (IsAuthenticated,)
@@ -218,9 +288,19 @@ class RotationReviewBulkActionView(APIView):
     def patch(self, request, *args, **kwargs):
         confirm_entries = request.data.get('confirm') or []
         dismiss_ids = request.data.get('dismiss_ids') or []
-        ScanState = ImageFile.RotationScanState
+        request_id = request.data.get('request_id')
+        if _bad_request_id(request_id):
+            return _error_reply('request_id, if given, must be a string of 1-64 characters.', 400)
+        if not isinstance(confirm_entries, list) or not isinstance(dismiss_ids, list):
+            return _error_reply('confirm and dismiss_ids must be lists.', 400)
+        cached = _cached_reply('rotation_review_bulk_action', request, request_id)
+        if cached:
+            return cached
 
-        confirmed_ids = []
+        ScanState = ImageFile.RotationScanState
+        HUMAN = ImageFile.RotationSignalSource.HUMAN
+
+        wanted = {}  # image id -> the ROTATION_REVIEW_FIELDS to write, in request order
         rejected = []
         for entry in confirm_entries:
             try:
@@ -241,31 +321,142 @@ class RotationReviewBulkActionView(APIView):
                     ),
                 })
                 continue
+            wanted[image_id] = ('confirm', {
+                'rotation_scan_state': ScanState.CONFIRMED,
+                'proposed_rotation_degrees': canonical_degrees,
+                'rotation_signal_source': HUMAN,
+            })
 
-            updated = (
-                ImageFile.objects
-                .filter(id=image_id, rotation_correction_applied=False)
-                .update(
-                    rotation_scan_state=ScanState.CONFIRMED,
-                    proposed_rotation_degrees=canonical_degrees,
-                    rotation_signal_source=ImageFile.RotationSignalSource.HUMAN,
-                )
-            )
-            if updated:
+        dismiss_targets = []
+        for raw in dismiss_ids:
+            try:
+                dismiss_targets.append(int(raw))
+            except (TypeError, ValueError):
+                continue
+
+        confirmed_ids, dismissed_count, entries = [], 0, []
+        with transaction.atomic():
+            ids = set(wanted) | set(dismiss_targets)
+            rows = {
+                row['id']: row for row in ImageFile.objects.select_for_update()
+                .filter(id__in=ids).order_by('id')
+                .values('id', 'rotation_applied_degrees', *ROTATION_REVIEW_FIELDS)
+            }
+
+            def settled(row):
+                # Confirmed, and the job has moved its faces there.
+                return (row['rotation_scan_state'] == ScanState.CONFIRMED
+                        and row['proposed_rotation_degrees'] is not None
+                        and row['rotation_applied_degrees']
+                        == common.snap_to_canonical_rotation(row['proposed_rotation_degrees']))
+
+            def write(image_id, row, after):
+                before = {f: row[f] for f in ROTATION_REVIEW_FIELDS}
+                if before != after:
+                    ImageFile.objects.filter(id=image_id).update(**after)
+                    entries.append([image_id, before, after])
+                    # An id named in both lists is confirmed, then dismissed.
+                    row.update(after)
+
+            for image_id, (_, after) in wanted.items():
+                row = rows.get(image_id)
+                if row is None or settled(row):
+                    rejected.append({'id': image_id, 'reason': 'no such image, or already corrected'})
+                    continue
+                write(image_id, row, after)
                 confirmed_ids.append(image_id)
-            else:
-                rejected.append({
-                    'id': image_id,
-                    'reason': 'no such image, or already corrected',
+
+            for image_id in dict.fromkeys(dismiss_targets):
+                row = rows.get(image_id)
+                if row is None or settled(row):
+                    continue
+                # Keeps the image's signal source, as the dismiss always has.
+                write(image_id, row, {
+                    'rotation_scan_state': ScanState.DISMISSED_NOT_ROTATED,
+                    'proposed_rotation_degrees': None,
+                    'rotation_signal_source': row['rotation_signal_source'],
                 })
+                dismissed_count += 1
 
-        dismissed = (
-            ImageFile.objects
-            .filter(id__in=dismiss_ids, rotation_correction_applied=False)
-            .update(rotation_scan_state=ScanState.DISMISSED_NOT_ROTATED, proposed_rotation_degrees=None)
-        )
+            _dispatch_face_moves([entry[0] for entry in entries])
 
-        if confirmed_ids:
-            correct_image_rotation_ids_task.delay(confirmed_ids)
+        result = {
+            'confirmed': len(confirmed_ids),
+            'dismissed': dismissed_count,
+            'rejected': rejected,
+            'undo_token': _signed_undo(request.user.pk, entries),
+        }
+        return _reply('rotation_review_bulk_action', request, request_id, result)
 
-        return Response({'confirmed': len(confirmed_ids), 'dismissed': dismissed, 'rejected': rejected})
+
+class RotationReviewRestoreView(APIView):
+    """Undo or redo one rotation-review commit (RotationReviewBulkActionView's
+    undo_token).
+
+    PATCH /api/rotation_review/restore/ {undo_token, direction: 'undo' |
+    'redo', request_id (optional, as for bulk_action)}
+
+    Same rule as undoing a face action (api/bulk_faces.py restore_faces):
+    an image is put back only if its review state is still exactly what the
+    commit left (undo) or found (redo); otherwise it's skipped, as
+    'changed_since' or 'not_found' (deleted). One already in the state being
+    restored counts as applied, with no change. The faces of an image whose
+    correction this changes are moved by the same background job a confirm
+    uses, right after this commits.
+
+    Reply: {direction, applied: [image ids], skipped: [{id, reason}]}.
+    """
+
+    permission_classes = (IsAuthenticated,)
+
+    def patch(self, request, *args, **kwargs):
+        token = request.data.get('undo_token')
+        direction = request.data.get('direction')
+        request_id = request.data.get('request_id')
+        if type(token) is not str or not token:
+            return _error_reply('undo_token must be a string.', 400)
+        if direction not in ('undo', 'redo'):
+            return _error_reply("direction must be 'undo' or 'redo'.", 400)
+        if _bad_request_id(request_id):
+            return _error_reply('request_id, if given, must be a string of 1-64 characters.', 400)
+        try:
+            entries = _read_undo(token, request.user.pk)
+        except bulk_faces.UndoRefused as e:
+            return _error_reply(e.message, e.status)
+        cached = _cached_reply('rotation_review_restore', request, request_id)
+        if cached:
+            return cached
+
+        applied, skipped = [], []
+        with transaction.atomic():
+            rows = {
+                row['id']: row for row in ImageFile.objects.select_for_update()
+                .filter(id__in=[entry[0] for entry in entries]).order_by('id')
+                .values('id', *ROTATION_REVIEW_FIELDS)
+            }
+            changed = []
+            # An undo walks the commit's images newest first, a redo oldest
+            # first (one commit names each image once, so this only matters
+            # if that ever changes).
+            for image_id, before, after in (reversed(entries) if direction == 'undo' else entries):
+                expect, target = (after, before) if direction == 'undo' else (before, after)
+                row = rows.get(image_id)
+                if row is None:
+                    skipped.append({'id': image_id, 'reason': 'not_found'})
+                    continue
+                current = {f: row[f] for f in ROTATION_REVIEW_FIELDS}
+                if current == {f: target[f] for f in ROTATION_REVIEW_FIELDS}:
+                    applied.append(image_id)
+                    continue
+                if current != {f: expect[f] for f in ROTATION_REVIEW_FIELDS}:
+                    skipped.append({'id': image_id, 'reason': 'changed_since'})
+                    continue
+                writes = {f: target[f] for f in ROTATION_REVIEW_FIELDS}
+                ImageFile.objects.filter(id=image_id).update(**writes)
+                row.update(writes)
+                applied.append(image_id)
+                changed.append(image_id)
+            _dispatch_face_moves(changed)
+
+        result = {'direction': direction, 'applied': applied, 'skipped': skipped}
+        return _reply('rotation_review_restore', request, request_id, result)

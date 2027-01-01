@@ -909,7 +909,8 @@ def audit_image_rotation_ml_task():
 def correct_image_rotation_task():
     """Scheduled SAFETY-NET sweep around face_manager.rotation_correction.
     run_rotation_correction() -- catches any CONFIRMED-but-not-yet-
-    corrected image the on-demand correct_image_rotation_ids_task below
+    corrected image (or, after an undo, one no longer confirmed whose faces
+    are still corrected) the on-demand correct_image_rotation_ids_task below
     missed (e.g. a lost broker message, a worker crash mid-task). The
     common case (a human confirms, sees it corrected within moments) is
     handled by that on-demand task instead -- this one is deliberately
@@ -933,8 +934,16 @@ def correct_image_rotation_task():
             _log_task_crash('correct_image_rotation_task', e)
 
 
+#: An image another process has locked (the face scan on it, or another run
+#: of the correction) is tried again this often, this many times, before it's
+#: left to the hourly sweep -- so the undo of a confirm that lands while the
+#: confirm's own correction is still running gets its faces back in seconds.
+ROTATION_BUSY_RETRY_SECONDS = 10
+ROTATION_BUSY_MAX_ATTEMPTS = 30
+
+
 @shared_task(ignore_result=True, name='face_manager.correct_image_rotation_ids')
-def correct_image_rotation_ids_task(image_ids):
+def correct_image_rotation_ids_task(image_ids, attempt=1):
     """On-demand (NOT scheduled -- dispatched directly via .delay() right
     after a human confirms a rotation, see api.rotation_review_views'
     RotationReviewBulkActionView) wrapper around run_rotation_correction(),
@@ -949,7 +958,8 @@ def correct_image_rotation_ids_task(image_ids):
     If this task's message is ever lost entirely (broker restart, a
     worker crash before it starts), there's no retry here -- the
     scheduled sweep above is exactly the recourse for that case, just on
-    its own (longer) cadence.
+    its own (longer) cadence. Images that were locked by another process
+    (result['busy']) are retried, see ROTATION_BUSY_RETRY_SECONDS.
     """
     try:
         result = run_rotation_correction(image_ids=image_ids)
@@ -957,5 +967,10 @@ def correct_image_rotation_ids_task(image_ids):
             f"correct_image_rotation_ids_task({image_ids}): corrected {result['corrected']}, "
             f"failed {result['failed']}"
         )
+        busy = result.get('busy') or []
+        if busy and attempt < ROTATION_BUSY_MAX_ATTEMPTS:
+            correct_image_rotation_ids_task.apply_async(
+                args=[busy], kwargs={'attempt': attempt + 1}, countdown=ROTATION_BUSY_RETRY_SECONDS,
+            )
     except Exception as e:
         _log_task_crash('correct_image_rotation_ids_task', e)

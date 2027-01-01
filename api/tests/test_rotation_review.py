@@ -8,6 +8,7 @@ from unittest import mock
 from django.conf import settings
 from rest_framework import status
 
+import common
 from filepopulator.models import ImageFile
 
 from api.tests import ApiTestCase
@@ -182,7 +183,9 @@ class RotationReviewBulkActionViewTests(ApiTestCase):
             {'confirm': [{'id': self.img_a.id, 'direction': 'cw'}]}, format='json',
         )
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
-        self.assertEqual(resp.data, {'confirmed': 1, 'dismissed': 0, 'rejected': []})
+        self.assertEqual({k: resp.data[k] for k in ('confirmed', 'dismissed', 'rejected')},
+                         {'confirmed': 1, 'dismissed': 0, 'rejected': []})
+        self.assertIsInstance(resp.data['undo_token'], str)
         self.img_a.refresh_from_db()
         self.assertEqual(self.img_a.rotation_scan_state, ImageFile.RotationScanState.CONFIRMED)
         self.assertEqual(self.img_a.proposed_rotation_degrees, 90.0)
@@ -247,9 +250,15 @@ class RotationReviewBulkActionViewTests(ApiTestCase):
         self.assertEqual(resp.data['confirmed'], 0)
         self.assertEqual(len(resp.data['rejected']), 1)
 
+    def _settle(self, image):
+        """Confirmed, with its faces moved (the correction job has run)."""
+        image.rotation_scan_state = ImageFile.RotationScanState.CONFIRMED
+        image.rotation_correction_applied = True
+        image.rotation_applied_degrees = common.snap_to_canonical_rotation(image.proposed_rotation_degrees)
+        image.save(update_fields=['rotation_scan_state', 'rotation_correction_applied', 'rotation_applied_degrees'])
+
     def test_confirm_rejects_an_already_corrected_image(self):
-        self.img_a.rotation_correction_applied = True
-        self.img_a.save(update_fields=['rotation_correction_applied'])
+        self._settle(self.img_a)
         resp = self.client.patch(
             "/api/rotation_review/bulk_action/",
             {'confirm': [{'id': self.img_a.id, 'direction': 'cw'}]}, format='json',
@@ -269,7 +278,8 @@ class RotationReviewBulkActionViewTests(ApiTestCase):
         resp = self.client.patch(
             "/api/rotation_review/bulk_action/", {'dismiss_ids': [self.img_b.id]}, format='json',
         )
-        self.assertEqual(resp.data, {'confirmed': 0, 'dismissed': 1, 'rejected': []})
+        self.assertEqual({k: resp.data[k] for k in ('confirmed', 'dismissed', 'rejected')},
+                         {'confirmed': 0, 'dismissed': 1, 'rejected': []})
         self.img_b.refresh_from_db()
         self.assertEqual(
             self.img_b.rotation_scan_state, ImageFile.RotationScanState.DISMISSED_NOT_ROTATED,
@@ -287,8 +297,7 @@ class RotationReviewBulkActionViewTests(ApiTestCase):
         self.assertEqual(resp.data['dismissed'], 1)
 
     def test_dismiss_rejects_an_already_corrected_image(self):
-        self.img_b.rotation_correction_applied = True
-        self.img_b.save(update_fields=['rotation_correction_applied'])
+        self._settle(self.img_b)
         resp = self.client.patch(
             "/api/rotation_review/bulk_action/", {'dismiss_ids': [self.img_b.id]}, format='json',
         )
@@ -311,10 +320,15 @@ class RotationReviewBulkActionViewTests(ApiTestCase):
         self.assertIn(resp.status_code, (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
 
     def test_confirm_dispatches_an_on_demand_correction_task_for_those_ids(self):
-        self.client.patch(
-            "/api/rotation_review/bulk_action/",
-            {'confirm': [{'id': self.img_a.id, 'direction': 'cw'}]}, format='json',
-        )
+        # Once the commit is in: the job mustn't read the state before it.
+        with self.captureOnCommitCallbacks(execute=False) as callbacks:
+            self.client.patch(
+                "/api/rotation_review/bulk_action/",
+                {'confirm': [{'id': self.img_a.id, 'direction': 'cw'}]}, format='json',
+            )
+        self.mock_dispatch.assert_not_called()
+        for callback in callbacks:
+            callback()
         self.mock_dispatch.assert_called_once_with([self.img_a.id])
 
     def test_rejected_entries_are_not_dispatched(self):

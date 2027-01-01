@@ -65,6 +65,7 @@ urlpatterns = [
     path(r'mobile/bulk_verify/', mobile_views.BulkVerify.as_view(), name='bulk_verify'),
     path(r'rotation_review/', rotation_review_views.RotationReviewListView.as_view(), name='rotation_review'),
     path(r'rotation_review/bulk_action/', rotation_review_views.RotationReviewBulkActionView.as_view(), name='rotation_review_bulk_action'),
+    path(r'rotation_review/restore/', rotation_review_views.RotationReviewRestoreView.as_view(), name='rotation_review_restore'),
     path(r'geocode_review/', geocode_views.GeocodeReviewListView.as_view(), name='geocode_review'),
     path(r'geocode_review/action/', geocode_views.GeocodeReviewActionView.as_view(), name='geocode_review_action'),
     path(r'geocode_review/search_places/', geocode_views.GeocodeReviewSearchPlacesView.as_view(), name='geocode_review_search_places'),

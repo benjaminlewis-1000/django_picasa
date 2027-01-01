@@ -6,8 +6,9 @@ from django.db.models.expressions import RawSQL
 from face_manager.models import Person, Face
 from face_manager.safe_save import face_snapshot, save_face_if_unchanged
 from face_manager import reencode_backoff, video_geometry
-from filepopulator.models import ImageFile, below_collection_floor
+from filepopulator.models import ImageFile, below_collection_floor, image_rotation_lock_name
 from insightface.app import FaceAnalysis
+import contextlib
 import ctypes
 from collections import Counter
 import django
@@ -320,7 +321,43 @@ class FaceExtractor(object):
                     "find_and_encode_faces() already running elsewhere -- skipping this run."
                 )
                 return
-            self._find_and_encode_faces_locked(max_runtime_seconds=max_runtime_seconds)
+            try:
+                self._find_and_encode_faces_locked(max_runtime_seconds=max_runtime_seconds)
+            finally:
+                self._release_image_rotation_lock()
+
+    def _release_image_rotation_lock(self):
+        lock = getattr(self, '_image_rotation_lock', None)
+        if lock is not None:
+            lock.close()
+
+    def _hold_image_rotation_lock(self, img_obj):
+        """Take the image's rotation lock (filepopulator.models.
+        image_rotation_lock_name, also held by face_manager.
+        rotation_correction while it moves the image's faces to a new
+        rotation) for as long as this image is processed, releasing the
+        previous image's. Re-reads the image's rotation: the list of images
+        was loaded when the run started, and a confirm or an undo since
+        changes which rotation the image decodes at. Returns False -- skip
+        the image this run; isProcessed stays False, so a later run picks
+        it up -- if the lock is held elsewhere, or the image's faces aren't
+        yet in the rotation it's shown at (a confirm or undo whose
+        correction hasn't run): detecting then would match the new
+        detections against faces in the other rotation (dev_facewire
+        rotation undo, 2026-12-31)."""
+        self._release_image_rotation_lock()
+        lock = self._image_rotation_lock = contextlib.ExitStack()
+        if not lock.enter_context(common.advisory_lock(image_rotation_lock_name(img_obj.id))):
+            lock.close()
+            return False
+        img_obj.refresh_from_db(fields=[
+            'rotation_scan_state', 'proposed_rotation_degrees',
+            'rotation_applied_degrees', 'rotation_correction_applied',
+        ])
+        if img_obj.face_rotation_pending:
+            lock.close()
+            return False
+        return True
 
     def _find_and_encode_faces_locked(self, max_runtime_seconds=None):
         # # # unprocessed_imgs = ImageFile.objects.filter(filename='/photos/Completed/Pictures_finished/Nicholas\' Pictures/Christmas time and Goblin Valley/PC094087.JPG') # SOLVED 
@@ -375,6 +412,9 @@ class FaceExtractor(object):
             # caught further down) -- see _trim_malloc_arena()'s own
             # comment for why this is needed at all.
             _trim_malloc_arena()
+
+            if not self._hold_image_rotation_lock(img_obj):
+                continue
 
             source_file = img_obj.filename
             print(source_file)

@@ -31,9 +31,27 @@ locked in by PointTransformTests below.
 from common.open_img_oriented import CANONICAL_ROTATIONS_DEG, snap_to_canonical_rotation
 
 __all__ = [
-    'CANONICAL_ROTATIONS_DEG', 'snap_to_canonical_rotation',
+    'CANONICAL_ROTATIONS_DEG', 'snap_to_canonical_rotation', 'rotation_between',
     'transformed_image_size', 'transform_point', 'transform_box', 'transform_kps',
 ]
+
+
+_QUARTER_TURNS_TO_DEGREES = {0: None, 1: 90.0, 2: 180.0, 3: -90.0}
+
+
+def rotation_between(from_degrees, to_degrees):
+    """The correction that takes an image shown at from_degrees to
+    to_degrees -- each None (no extra rotation) or one of
+    CANONICAL_ROTATIONS_DEG. Returns one of CANONICAL_ROTATIONS_DEG, or None
+    if they're the same. Quarter turns add up (PIL's ROTATE_90 twice is
+    ROTATE_180), so e.g. 90 -> None is -90, 90 -> -90 is 180, and the
+    result applied to from_degrees's image gives to_degrees's exactly.
+    """
+    for degrees in (from_degrees, to_degrees):
+        if degrees is not None and degrees not in CANONICAL_ROTATIONS_DEG:
+            raise ValueError(f"expected None or one of {CANONICAL_ROTATIONS_DEG}, got {degrees}")
+    quarter_turns = round(((to_degrees or 0.0) - (from_degrees or 0.0)) / 90.0) % 4
+    return _QUARTER_TURNS_TO_DEGREES[quarter_turns]
 
 
 def transformed_image_size(old_width, old_height, snapped_degrees):

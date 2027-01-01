@@ -269,12 +269,43 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
   new coordinates). A read-only prod check found 979 of 21,996 cached coordinates (3,365
   photos) would get a different `nearest_metro_name`, 432 of them going from none to a city
   (243 to Provo); 91 of the 979 are hand-corrected (`metro_override`) and 187 validated as-is,
-  which a recompute should skip. Whether to recompute is the user's call. Tests:
+  which a recompute should skip. The user decided (2026-12-30) not to recompute. Tests:
   `test_geocoding.py` `EastWestSearchBoxTests`. Needs gunicorn HUP + Celery worker restart.
 - **Person edits (2026-12-29, frontend audit L24/L26).** `rename` checks the name
   case-insensitively, like `face_to_new_person` (changing the case of your own name is fine),
   and `rename`/`set_birth_date`/`toggle_further_unlikely` clear the 25 s people-list cache on
   commit (`person_merge.clear_person_list_cache`), as a merge does.
+- **Rotation Review commits can be undone (2026-12-31, frontend Undo/Redo).**
+  `rotation_review/bulk_action/` now returns `undo_token` (signed, salt
+  `api.rotation_review.undo`, a day old at most: each changed image's
+  `ROTATION_REVIEW_FIELDS` before and after) and takes `request_id`;
+  `PATCH rotation_review/restore/ {undo_token, direction}` puts an image back only if it's still
+  as the commit left it (undo) or found it (redo), else `skipped` (`changed_since`/`not_found`).
+  - **New column `ImageFile.rotation_applied_degrees`** (migration 0043, filled from the confirmed
+    angle for every already-corrected image): which rotation the image's faces (box, kps,
+    thumbnails) and `thumbnail_small` are in. `rotation_correction_applied` is kept equal to
+    "that is not None". `face_rotation_target_degrees` is where they should be (the confirmed
+    angle snapped, or None); `face_rotation_pending` = the two differ; `face_rotation_pending_q()`
+    finds candidates (inexact for an off-quarter confirmed angle; the property decides).
+  - `face_manager/rotation_correction.py` now moves faces from wherever they are to wherever they
+    should be (`rotation_between`; quarter turns compose exactly): into a correction, back out
+    (an undo, or a dismiss after one), or between two. Going back out doesn't clear `isProcessed`.
+    Faces and the record of where they are commit in one transaction (they didn't before: a
+    failure between would have moved them twice). Under the image's lock it re-reads and goes
+    again if a confirm/undo landed mid-move (`MAX_PASSES_PER_IMAGE`); a locked image is returned
+    as `busy`, and the on-demand task retries those every 10 s, 30 times.
+  - **The face scan takes the same per-image lock** (`filepopulator.models.
+    image_rotation_lock_name`, in `face_extract_encode._hold_image_rotation_lock`), re-reads the
+    image's rotation (the list was loaded when the run started), and skips an image whose faces
+    are pending - detecting then would match new detections against faces in the other rotation.
+  - The bulk action refuses only a confirm that's finished (confirmed, faces moved there); an
+    undone image can be committed again at once. Dispatch of the job is on commit, for images
+    left pending. A box that ran past the photo's edge is trimmed there by a correction, so an
+    undo brings it back trimmed (46 of 11,101 faces on corrected prod photos overhang; landmarks
+    come back exact to float rounding). A rolled-back prod check of 75 photos / 957 faces: every
+    face back after undo + redo except that trimmed case; ~0.12 s per photo.
+  - Tests: `api/tests/test_rotation_undo.py`, `face_manager/tests/test_rotation_undo.py`.
+    Deploy: migrate, gunicorn HUP, Celery worker restart.
 - **Session status snapshot (2026-11-09/10) -- several threads in progress at once, noted here so
   they're not lost.** Search "box clamping without kps consistency" and "centroid check, not
   per-point" for the full write-ups behind the constraint-related items below.

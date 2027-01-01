@@ -471,8 +471,10 @@ class RunRotationCorrectionTests(TestCase):
         self.already_applied.rotation_scan_state = ScanState.CONFIRMED
         self.already_applied.proposed_rotation_degrees = 90.0
         self.already_applied.rotation_correction_applied = True
+        self.already_applied.rotation_applied_degrees = 90.0
         self.already_applied.save(update_fields=[
             'rotation_scan_state', 'proposed_rotation_degrees', 'rotation_correction_applied',
+            'rotation_applied_degrees',
         ])
 
         self.flagged = make_image(relative_fixture="naming/good/3.JPEG")
@@ -488,14 +490,14 @@ class RunRotationCorrectionTests(TestCase):
             result = run_rotation_correction()
 
         mock_apply.assert_not_called()
-        self.assertEqual(result, {'corrected': 0, 'failed': 0, 'failures': []})
+        self.assertEqual(result, {'corrected': 0, 'failed': 0, 'failures': [], 'busy': []})
 
     def test_only_confirmed_and_not_yet_applied_images_are_processed(self):
         from face_manager.rotation_correction import run_rotation_correction
 
         with patch('face_extract_encode.FaceExtractor') as MockExtractor, \
              patch('face_manager.rotation_correction.apply_rotation_correction') as mock_apply:
-            mock_apply.return_value = {'updated_face_ids': [], 'new_face_ids': []}
+            mock_apply.return_value = {'updated_face_ids': [], 'faces_now_at': 90.0}
             result = run_rotation_correction()
 
         mock_apply.assert_called_once()
@@ -505,6 +507,7 @@ class RunRotationCorrectionTests(TestCase):
 
         self.confirmed.refresh_from_db()
         self.assertTrue(self.confirmed.rotation_correction_applied)
+        self.assertEqual(self.confirmed.rotation_applied_degrees, 90.0)
 
     def test_image_ids_narrows_the_queryset(self):
         from face_manager.rotation_correction import run_rotation_correction
@@ -517,7 +520,7 @@ class RunRotationCorrectionTests(TestCase):
 
         with patch('face_extract_encode.FaceExtractor'), \
              patch('face_manager.rotation_correction.apply_rotation_correction') as mock_apply:
-            mock_apply.return_value = {'updated_face_ids': [], 'new_face_ids': []}
+            mock_apply.return_value = {'updated_face_ids': [], 'faces_now_at': -90.0}
             result = run_rotation_correction(image_ids=[other.id])
 
         mock_apply.assert_called_once()
@@ -538,6 +541,7 @@ class RunRotationCorrectionTests(TestCase):
 
         self.confirmed.refresh_from_db()
         self.assertFalse(self.confirmed.rotation_correction_applied)
+        self.assertIsNone(self.confirmed.rotation_applied_degrees)
 
 
 class CorrectImageRotationTaskTests(TestCase):
@@ -636,7 +640,7 @@ class RunRotationCorrectionPerImageLockTests(TestCase):
             result = run_rotation_correction()
 
         mock_apply.assert_not_called()
-        self.assertEqual(result, {'corrected': 0, 'failed': 0, 'failures': []})
+        self.assertEqual(result, {'corrected': 0, 'failed': 0, 'failures': [], 'busy': [self.image.id]})
         self.image.refresh_from_db()
         self.assertFalse(self.image.rotation_correction_applied)
 
@@ -652,7 +656,8 @@ class RunRotationCorrectionPerImageLockTests(TestCase):
 
         class _LockEntersThenMarksAppliedElsewhere:
             def __enter__(self_inner):
-                ImageFile.objects.filter(id=self.image.id).update(rotation_correction_applied=True)
+                ImageFile.objects.filter(id=self.image.id).update(
+                    rotation_correction_applied=True, rotation_applied_degrees=90.0)
                 return True
 
             def __exit__(self_inner, *exc_info):

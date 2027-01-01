@@ -1034,7 +1034,30 @@ class ImageFile(models.Model):
     # (not duplicate) its existing faces once it starts seeing the
     # now-rotation-aware decoded pixels. No pixel data is ever rewritten
     # to disk -- the rotation is always applied live, on every decode.
+    # Since 2026-12-31 (rotation undo) this is kept equal to
+    # `rotation_applied_degrees is not None`, which is what the code reads.
     rotation_correction_applied = models.BooleanField(default=False, db_default=False)
+    # The rotation (90/-90/180, None = as EXIF shows it) this image's Face
+    # boxes/kps/thumbnails and thumbnail_small are currently in. It differs
+    # from face_rotation_target_degrees between a confirm, or the undo of
+    # one, and the background job (face_manager.rotation_correction) that
+    # moves the faces across -- which is how that job knows both where the
+    # faces are and where they go, in either direction (dev_facewire
+    # AUDIT.md rotation undo, 2026-12-31).
+    rotation_applied_degrees = models.FloatField(null=True, blank=True)
+
+    @property
+    def face_rotation_target_degrees(self):
+        """The rotation this image's faces should be in: the confirmed
+        correction, snapped to 90/-90/180, or None."""
+        degrees = self.confirmed_rotation_override_degrees
+        return None if degrees is None else common.snap_to_canonical_rotation(degrees)
+
+    @property
+    def face_rotation_pending(self):
+        """Whether the faces are in a different rotation from the one the
+        image is now shown in (see rotation_applied_degrees)."""
+        return self.rotation_applied_degrees != self.face_rotation_target_degrees
 
     @property
     def confirmed_rotation_override_degrees(self):
@@ -1103,7 +1126,10 @@ class ImageFile(models.Model):
         self.rotation_signal_source = None
         self.rotation_scan_logic_hash = ''
         self.rotation_ml_scan_hash = ''
+        # The faces are redetected against the new decode, so they're in
+        # no extra rotation.
         self.rotation_correction_applied = False
+        self.rotation_applied_degrees = None
 
     # thumbnail = models.ImageField(upload_to = settings.FILEPOPULATOR_THUMBNAIL_DIR, default = str(timezone.now) + '_thumbnail.jpg' )
 
@@ -1749,6 +1775,32 @@ class ImageFile(models.Model):
         return f"{self.exposure_num}/{self.exposure_denom}"
 
     exposure.short_description = 'Exposure'
+
+
+# The rotation-review columns a confirm/dismiss writes, and an undo of one
+# puts back (api/rotation_review_views.py).
+ROTATION_REVIEW_FIELDS = ('rotation_scan_state', 'proposed_rotation_degrees', 'rotation_signal_source')
+
+
+def image_rotation_lock_name(image_id):
+    """The advisory lock held while an image's faces are moved to a new
+    rotation (face_manager.rotation_correction) or detected against the
+    image's current rotation (face_extract_encode.find_and_encode_faces),
+    so neither runs on an image while the other is changing it."""
+    return f'face_manager.correct_image_rotation.{image_id}'
+
+
+def face_rotation_pending_q():
+    """Images whose faces may not be in the rotation the image is shown in
+    (ImageFile.face_rotation_pending, which is exact: this also matches a
+    CONFIRMED image whose stored angle isn't one of 90/-90/180). Used to
+    find the work for the correction job."""
+    confirmed = Q(rotation_scan_state=ImageFile.RotationScanState.CONFIRMED,
+                  proposed_rotation_degrees__isnull=False)
+    confirmed_not_there = confirmed & (
+        Q(rotation_applied_degrees__isnull=True) | ~Q(rotation_applied_degrees=F('proposed_rotation_degrees'))
+    )
+    return confirmed_not_there | (~confirmed & Q(rotation_applied_degrees__isnull=False))
 
 
 class FailedVideoFile(models.Model):
