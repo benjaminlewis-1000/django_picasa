@@ -149,35 +149,32 @@ def apply_rotation_correction(image, extractor):
         raise RuntimeError(f"Could not decode {image.filename} for rotation correction.")
     rotated_numpy = np.array(rotated_pil)
 
+    # The image's new size first: Face.save() checks each moved box against
+    # its photo's size (box_overlaps_photo), which must be the size the box
+    # is now measured in, not the one stored. The caller saves width/height
+    # with the rest, in the same transaction.
+    image.width, image.height = rotated_pil.size
+
     with transaction.atomic():
         updated_face_ids = []
         for face in image.face_set.all():
+            face.source_image_file = image
             new_left, new_top, new_right, new_bottom = transform_box(
                 face.box_left, face.box_top, face.box_right, face.box_bottom, old_w, old_h, turn,
             )
             new_kps = transform_kps(list(face.kps), old_w, old_h, turn) if face.kps else None
 
-            # Clamp left/top to >=0 only - exactly the same asymmetric
-            # invariant face_extract_encode.py's add_new_face() already
-            # applies to a freshly-detected box (see its own 2026-11-09
-            # incident writeup): Face.save() unconditionally rejects a
-            # negative box_left/box_top, but has no equivalent ceiling on
-            # box_right/box_bottom, and nothing downstream slices a pixel
-            # array from the stored box columns directly (get_square_face_img
-            # -- see _save_face_thumbnail below -- re-clamps independently
-            # from whatever bbox it's handed). A pre-existing box whose
-            # right/bottom edge already touched or ran past the original
-            # image's edge (never caught - there's no such ceiling check)
-            # maps to a negative left/top under a 90/-90 transform; without
-            # this, that negative value hit Face.save()'s real validation
-            # and rolled back the whole image's correction, retried forever
-            # by the scheduled sweep with zero chance of success (2026-11-20
-            # incident). kps is deliberately left untouched either way, same
-            # reasoning as the original invariant: it feeds LVFace alignment
-            # and must stay faithful to the real transformed geometry, not a
-            # storage convenience, and the box/kps consistency constraint is
-            # centroid-based so it already tolerates this on its own.
-            new_box = (max(0, new_left), max(0, new_top), new_right, new_bottom)
+            # Stored exactly as transformed, even where it runs past the
+            # photo's edge (2027-01-01, AUDIT.md F3). This used to clamp
+            # left/top at 0, because Face.save() refused a negative value
+            # there (a box whose right edge sat on the photo's width maps to
+            # top=-1 under a 90-degree turn; unclamped, that rolled back the
+            # whole image's correction, 2026-11-20) -- but clamping cut the
+            # box, and an undo brought it back cut. Face.save() now only
+            # asks that a photo face's box reach the photo, which every
+            # quarter turn preserves (see box_overlaps_photo), and the
+            # thumbnail crop below clamps itself (get_square_face_img).
+            new_box = (new_left, new_top, new_right, new_bottom)
             face.box_left, face.box_top, face.box_right, face.box_bottom = new_box
             if new_kps is not None:
                 face.kps = new_kps
@@ -190,7 +187,6 @@ def apply_rotation_correction(image, extractor):
             updated_face_ids.append(face.id)
 
         image.image = rotated_pil
-        image.width, image.height = rotated_pil.size
         image._generate_thumbnail()
         if to_degrees is not None:
             image.isProcessed = False

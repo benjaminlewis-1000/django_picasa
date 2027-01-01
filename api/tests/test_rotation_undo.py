@@ -3,20 +3,23 @@
 RotationReviewRestoreView (PATCH /api/rotation_review/restore/).
 
 The face geometry side (moving faces into and back out of a correction) is
-in face_manager/tests/test_rotation_undo.py; the last class here runs the
-two together.
+in face_manager/tests/test_rotation_undo.py; RoundTripWithRealFacesTests
+here runs the two together. The Dispatch*Tests classes cover the job
+failing to start once a change is saved (AUDIT.md L28).
 
 Run with: manage.py test api.tests.test_rotation_undo
 """
 from unittest import mock
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.core import signing
+from django.test import TransactionTestCase
 from rest_framework import status
 from rest_framework.test import APIClient
 
 from api.rotation_review_views import ROTATION_UNDO_SALT
-from api.tests import ApiTestCase
+from api.tests import ApiTestCase, FaceFixtureMixin, ensure_sentinel_people
 from face_manager.rotation_correction import run_rotation_correction
 from face_manager.tests.test_rotation_correction import _mock_extractor
 from filepopulator.models import ROTATION_REVIEW_FIELDS, ImageFile
@@ -372,3 +375,102 @@ class RoundTripWithRealFacesTests(RotationUndoTestCase):
         w, h = self.original[0]
         (left, top, right, bottom), _ = self.original[1][0]
         self.assertEqual(faces[0][0], (w - 1 - right, h - 1 - bottom, w - 1 - left, h - 1 - top))
+
+
+class DispatchFailureTests(RotationUndoTestCase):
+    """The job that moves the faces can't be started once a commit or undo
+    is saved (Redis down, say): the reply is still the real one, undo token
+    and all, and the hourly sweep moves the faces instead."""
+
+    def setUp(self):
+        super().setUp()
+        self.dispatched.side_effect = ConnectionError('Redis is down')
+
+    def test_a_commit_still_replies_with_its_undo_token(self):
+        with self.assertLogs(settings.LOGGER, level='ERROR') as logs:
+            reply = self.commit(confirm=[(self.a, 'cw')], dismiss=[self.b])
+        self.assertEqual((reply['confirmed'], reply['dismissed']), (1, 1))
+        self.assertIsNotNone(reply['undo_token'])
+        self.assertEqual(self.review_state(self.a)['rotation_scan_state'], ScanState.CONFIRMED)
+        self.assertEqual(self.dispatched.call_count, 1)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn(str(self.a.id), logs.output[0])
+        self.assertIn('hourly correction sweep', logs.output[0])
+
+    def test_an_undo_still_replies_with_what_it_restored(self):
+        self.dispatched.side_effect = None
+        token = self.commit(confirm=[(self.a, 'cw')])['undo_token']
+        self.settle(self.a)
+        self.dispatched.side_effect = ConnectionError('Redis is down')
+        with self.assertLogs(settings.LOGGER, level='ERROR'):
+            reply = self.restore(token, 'undo')
+        self.assertEqual(reply['applied'], [self.a.id])
+        self.assertEqual(self.review_state(self.a)['rotation_scan_state'], ScanState.FLAGGED)
+
+    def test_a_retry_gets_the_same_reply_token_and_all(self):
+        with self.assertLogs(settings.LOGGER, level='ERROR'):
+            first = self.commit(confirm=[(self.a, 'cw')], request_id='redis-down-1')
+        second = self.commit(confirm=[(self.a, 'cw')], request_id='redis-down-1')
+        self.assertEqual(second, first)
+        self.assertIsNotNone(second['undo_token'])
+
+    def test_a_failing_lookup_is_caught_too(self):
+        self.dispatched.side_effect = None
+        with mock.patch.object(ImageFile, 'face_rotation_pending', new_callable=mock.PropertyMock,
+                               side_effect=RuntimeError('boom')), \
+                self.assertLogs(settings.LOGGER, level='ERROR'):
+            reply = self.commit(confirm=[(self.a, 'cw')])
+        self.assertIsNotNone(reply['undo_token'])
+        self.dispatched.assert_not_called()
+
+    def test_the_hourly_sweep_moves_the_faces_afterwards(self):
+        from face_manager.tasks import correct_image_rotation_task
+        face = self.make_face(self.a, box_left=5, box_top=6, box_right=40, box_bottom=45, kps=None)
+        with self.assertLogs(settings.LOGGER, level='ERROR'):
+            self.commit(confirm=[(self.a, 'cw')])
+        self.assertTrue(ImageFile.objects.get(id=self.a.id).face_rotation_pending)
+
+        with mock.patch('face_extract_encode.FaceExtractor', return_value=_mock_extractor()):
+            correct_image_rotation_task()
+
+        image = ImageFile.objects.get(id=self.a.id)
+        self.assertFalse(image.face_rotation_pending)
+        self.assertEqual(image.rotation_applied_degrees, 90.0)
+        face.refresh_from_db()
+        self.assertEqual((face.box_left, face.box_top), (6, 800 - 1 - 40))
+
+
+class DispatchFailureWithRealCommitsTests(FaceFixtureMixin, TransactionTestCase):
+    """The same with real commits: the callback then runs inside the
+    request, where its failure used to become the reply (a 500 after the
+    change was saved)."""
+
+    def setUp(self):
+        ensure_sentinel_people()
+        user = User.objects.create_user(username='tester', password='pw123456', is_staff=True)
+        self.client = APIClient()
+        self.client.force_authenticate(user=user)
+        self.image = self.make_image(relative_fixture="naming/good/1.JPG")
+        ImageFile.objects.filter(id=self.image.id).update(
+            rotation_scan_state=ScanState.FLAGGED, proposed_rotation_degrees=92.5,
+            rotation_signal_source=Source.LANDMARK_SINGLE_FACE)
+        patcher = mock.patch('api.rotation_review_views.correct_image_rotation_ids_task.delay',
+                             side_effect=ConnectionError('Redis is down'))
+        self.dispatched = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_commit_and_undo_reply_normally(self):
+        with self.assertLogs(settings.LOGGER, level='ERROR'):
+            resp = self.client.patch(BULK, {'confirm': [{'id': self.image.id, 'direction': 'cw'}],
+                                            'dismiss_ids': []}, format='json')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        token = resp.json()['undo_token']
+        self.assertIsNotNone(token)
+        self.assertEqual(self.dispatched.call_count, 1)
+
+        ImageFile.objects.filter(id=self.image.id).update(rotation_applied_degrees=90.0, rotation_correction_applied=True)
+        with self.assertLogs(settings.LOGGER, level='ERROR'):
+            resp = self.client.patch(RESTORE, {'undo_token': token, 'direction': 'undo'}, format='json')
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()['applied'], [self.image.id])
+        self.assertEqual(self.dispatched.call_count, 2)

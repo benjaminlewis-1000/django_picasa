@@ -222,11 +222,22 @@ def _dispatch_face_moves(image_ids):
     if not image_ids:
         return
 
+    # The change is already saved when this runs, so a failure here (Redis
+    # down, say) mustn't turn the reply into an error: the client would
+    # retry, find nothing left to change, and get no undo token back
+    # (AUDIT.md L28). The hourly sweep (face_manager.correct_image_rotation)
+    # moves the faces instead.
     def dispatch():
-        pending = [image.id for image in ImageFile.objects.filter(id__in=image_ids).order_by('id')
-                   if image.face_rotation_pending]
-        if pending:
-            correct_image_rotation_ids_task.delay(pending)
+        try:
+            pending = [image.id for image in ImageFile.objects.filter(id__in=image_ids).order_by('id')
+                       if image.face_rotation_pending]
+            if pending:
+                correct_image_rotation_ids_task.delay(pending)
+        except Exception as e:
+            settings.LOGGER.error(
+                f"Couldn't start moving the faces of images {sorted(image_ids)} after a Rotation Review "
+                f"change ({e!r}); the hourly correction sweep will do it."
+            )
     transaction.on_commit(dispatch)
 
 

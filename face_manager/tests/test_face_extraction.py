@@ -480,16 +480,16 @@ class AddNewFacePhotoCollectionGateTests(TestCase):
 
 @override_settings(MEDIA_ROOT="/tmp/face_manager_test_media")
 class AddNewFaceEdgeOfFrameBoxTests(TestCase):
-    """add_new_face()'s box-clamping behavior for a face detected
-    partially off-frame (2026-11-09, see CLAUDE.md) -- a real production
-    bug where clamping box_right/box_bottom down to the image's own
+    """add_new_face() stores the box the detector found for a face
+    detected partially off-frame, on every side. 2026-11-09 (see
+    CLAUDE.md): clamping box_right/box_bottom down to the image's own
     width/height (while leaving kps, from the same raw detection,
-    untouched) made the DB's face_kps_within_box_margin constraint
-    reject the INSERT every single time, permanently stuck. box_left/
-    box_top must still clamp to >=0 (Face.save() itself rejects a
-    negative value); box_right/box_bottom no longer clamp to img_w/img_h
-    at all -- see FaceKpsWithinBoxConstraintTests for the DB-constraint
-    side of this fix."""
+    untouched) made the DB's face_kps_within_box_margin constraint reject
+    the INSERT every single time, permanently stuck, so right/bottom stopped
+    being clamped. 2027-01-01 (AUDIT.md F3): left/top stopped being clamped
+    at 0 too, once Face.save() stopped refusing a negative value there --
+    it cut every face running off the left or top edge. See
+    face_manager/tests/test_uncut_boxes.py for Face.save()'s rule."""
 
     @classmethod
     def setUpClass(cls):
@@ -518,25 +518,64 @@ class AddNewFaceEdgeOfFrameBoxTests(TestCase):
             det_score=0.8, embedding=np.ones(512, dtype=np.float32), age=30, gender=0,
         )
 
-    def test_box_extending_past_left_edge_is_clamped_to_zero_not_negative(self):
+    def _stored(self):
+        face = Face.objects.get(source_image_file=self.image)
+        return face, (face.box_left, face.box_top, face.box_right, face.box_bottom)
+
+    def test_box_extending_past_left_edge_is_stored_as_detected(self):
         # Raw detection box starts at x=-80 (a person cut off by the
-        # photo's own left edge) -- box_left must come out >=0 (Face.
-        # save()'s own hard floor), even though the real detected
-        # position was negative.
+        # photo's own left edge). It used to be cut to 0.
         det = self._detection(
             bbox=[-80, 50, 100, 200],
             kps=[[-30, 90], [60, 90], [10, 130], [-20, 170], [40, 170]],
         )
         self.extractor.add_new_face(det, self.image, self.img_numpy)
-        face = Face.objects.get(source_image_file=self.image)
-        self.assertEqual(face.box_left, 0)
-        self.assertEqual(face.box_right, 100)
+        _, box = self._stored()
+        self.assertEqual(box, (-80, 50, 100, 200))
 
-    def test_kps_is_stored_unmodified_even_though_the_box_was_clamped(self):
-        # The real point of this fix: kps must reflect the TRUE raw
-        # detection, not be adjusted to fit the (necessarily clamped)
-        # stored box -- moving it would corrupt LVFace's own alignment
-        # and any future kps-replay re-encode.
+    def test_box_extending_past_top_edge_is_stored_as_detected(self):
+        det = self._detection(
+            bbox=[200, -60, 330, 110],
+            kps=[[240, -10], [300, -10], [270, 30], [245, 70], [295, 70]],
+        )
+        self.extractor.add_new_face(det, self.image, self.img_numpy)
+        _, box = self._stored()
+        self.assertEqual(box, (200, -60, 330, 110))
+
+    def test_a_face_running_past_every_edge_is_stored_as_detected(self):
+        # A face filling the whole frame (a close-up): the box is bigger
+        # than the photo on every side.
+        det = self._detection(
+            bbox=[-50, -40, 700, 530],
+            kps=[[180, 160], [460, 160], [320, 260], [200, 380], [440, 380]],
+        )
+        self.extractor.add_new_face(det, self.image, self.img_numpy)
+        _, box = self._stored()
+        self.assertEqual(box, (-50, -40, 700, 530))
+
+    def test_relative_size_is_the_whole_face_not_the_part_inside_the_photo(self):
+        # 180 px wide, of which 100 px are inside; 150 px tall. The image's
+        # shorter side is 480.
+        det = self._detection(
+            bbox=[-80, 50, 100, 200],
+            kps=[[-30, 90], [60, 90], [10, 130], [-20, 170], [40, 170]],
+        )
+        self.extractor.add_new_face(det, self.image, self.img_numpy)
+        face, _ = self._stored()
+        self.assertAlmostEqual(face.relative_size, 150 / 480)
+
+    def test_fractional_detector_coordinates_are_truncated_like_before(self):
+        det = self._detection(
+            bbox=[-80.7, -3.2, 100.9, 200.4],
+            kps=[[-30, 90], [60, 90], [10, 130], [-20, 170], [40, 170]],
+        )
+        self.extractor.add_new_face(det, self.image, self.img_numpy)
+        _, box = self._stored()
+        self.assertEqual(box, (-80, -3, 100, 200))
+
+    def test_kps_is_stored_unmodified(self):
+        # kps must reflect the TRUE raw detection -- moving it would corrupt
+        # LVFace's own alignment and any future kps-replay re-encode.
         det = self._detection(
             bbox=[-80, 50, 100, 200],
             kps=[[-30, 90], [60, 90], [10, 130], [-20, 170], [40, 170]],
@@ -547,12 +586,9 @@ class AddNewFaceEdgeOfFrameBoxTests(TestCase):
 
     def test_box_extending_past_right_edge_is_stored_unclamped(self):
         # Raw detection box extends to x=720 on a 640px-wide image --
-        # box_right is no longer clamped down to 640 at all (unlike
-        # box_left/box_top, nothing requires box_right to stay within
-        # the image: Face.save() only rejects NEGATIVE values, and
-        # get_square_face_img() -- the real thumbnail cropping path --
-        # independently re-clamps straight from the raw detection bbox,
-        # never reading this stored column).
+        # box_right isn't clamped down to 640 (get_square_face_img() -- the
+        # real thumbnail cropping path -- re-clamps straight from the raw
+        # detection bbox, never reading this stored column).
         det = self._detection(
             bbox=[400, 50, 720, 200],
             kps=[[450, 90], [670, 90], [560, 130], [440, 170], [660, 170]],
@@ -572,19 +608,70 @@ class AddNewFaceEdgeOfFrameBoxTests(TestCase):
         self.assertEqual(face.box_bottom, 550)
 
     def test_a_realistic_off_frame_detection_saves_successfully(self):
-        # End-to-end regression for the real reported bug: a detection
-        # whose box needed left-clamping, with a kps point that was
-        # valid relative to the TRUE (unclamped) box but would have
-        # failed the old margin check against the artificially-shrunk
-        # one -- must now save without raising.
+        # End-to-end regression for the real reported bug (2026-11-09): a
+        # detection running off the left and bottom edges, with kps points
+        # past the left edge -- must save without raising, box as detected.
         det = self._detection(
             bbox=[-152, 446, 297, 1062],
             kps=[[-36.19, 643.27], [154.48, 707.84], [2.12, 787.39], [-81.45, 874.91], [60.41, 929.19]],
         )
         self.extractor.add_new_face(det, self.image, self.img_numpy)
-        face = Face.objects.get(source_image_file=self.image)
-        self.assertEqual(face.box_left, 0)
+        face, box = self._stored()
+        self.assertEqual(box, (-152, 446, 297, 1062))
         self.assertIsNotNone(face.id)
+
+
+@override_settings(MEDIA_ROOT="/tmp/face_manager_test_media")
+class UpdateExistingFaceUncutBoxTests(TestCase):
+    """update_existing_face_to_insightface() (a face the scan finds again)
+    stores the new detection's box as found. It used to clamp all four
+    sides into the photo, so a confirmed rotation's rescan re-cut every face
+    it re-found at an edge (2027-01-01, AUDIT.md F3). Built via __new__, as
+    in test_lvface.py's UpdateExistingFaceLvfaceEncodingTests: this path
+    never touches the ONNX models."""
+
+    def setUp(self):
+        import torchvision.ops.boxes as bops
+        self.image = make_image()  # 800 x 286
+        self.extractor = FaceExtractor.__new__(FaceExtractor)
+        self.extractor.iou_function = bops.distance_box_iou
+        self.extractor.gender_map = {1: 'M', 0: 'F'}
+        self.extractor.IOU_thresh = 0.3
+
+    def _new_data(self, bbox):
+        import insightface.app.common
+        bl, bt, br, bb = bbox
+        cx, cy = (bl + br) / 2, (bt + bb) / 2
+        return insightface.app.common.Face(
+            bbox=np.array(bbox, dtype=np.float32), kps=np.array([[cx, cy]] * 5, dtype=np.float32),
+            det_score=0.9, embedding=np.ones(512, dtype=np.float32), age=30, gender=0,
+        )
+
+    def _refound(self, existing_box, detected_box):
+        face = make_face(self.image, **dict(zip(('box_left', 'box_top', 'box_right', 'box_bottom'), existing_box)))
+        with override_settings(LVFACE_ENCODING_ENABLED=False):
+            self.extractor.update_existing_face_to_insightface(face, self._new_data(detected_box))
+        face.refresh_from_db()
+        return (face.box_left, face.box_top, face.box_right, face.box_bottom)
+
+    def test_a_detection_past_the_left_and_top_edges_is_stored_as_found(self):
+        self.assertEqual(self._refound((1, 1, 60, 70), (-20, -15, 60, 70)), (-20, -15, 60, 70))
+
+    def test_a_detection_past_the_right_and_bottom_edges_is_stored_as_found(self):
+        w, h = self.image.width, self.image.height
+        self.assertEqual(self._refound((w - 60, h - 70, w - 1, h - 1), (w - 60, h - 70, w + 25, h + 30)),
+                         (w - 60, h - 70, w + 25, h + 30))
+
+    def test_the_face_keeps_its_id_name_and_review_state(self):
+        person = make_person('Refound Person')
+        face = make_face(self.image, declared_name=person, box_left=1, box_top=1, box_right=60, box_bottom=70)
+        Face.objects.filter(id=face.id).update(validated=True)
+        face.refresh_from_db()
+        with override_settings(LVFACE_ENCODING_ENABLED=False):
+            self.extractor.update_existing_face_to_insightface(face, self._new_data((-20, -15, 60, 70)))
+        face.refresh_from_db()
+        self.assertEqual((face.declared_name_id, face.validated), (person.id, True))
+        self.assertEqual(Face.objects.filter(source_image_file=self.image).count(), 1)
 
 
 @override_settings(MEDIA_ROOT="/tmp/face_manager_test_media")
@@ -1355,61 +1442,170 @@ class UpdateListOfNoMatchingDetectsTests(TestCase):
     propagated all the way up through find_and_encode_faces() into
     face_manager.tasks.process_faces()'s bare except:, silently aborting
     the *entire* scheduled run, not just this one face -- confirmed
-    against a real production case (FastFoto_0248.jpg) before fixing."""
+    against a real production case (FastFoto_0248.jpg) before fixing.
+
+    Since 2027-01-01 (AUDIT.md F3/M13) a kept face's box is left as it is
+    rather than clamped into the photo, and the "measured in the swapped
+    frame" check goes by the box's centre, so a real face cut off by the
+    edge isn't deleted."""
 
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
         cls.extractor = FaceExtractor()
 
+    def _face_with_stored_box(self, img, box, **kwargs):
+        """A face whose stored box is `box`, written past Face.save() -- as
+        rows stored before it checked that a photo face's box reaches the
+        photo (one on prod, 2027-01-01) or measured in a frame since fixed."""
+        face = make_face(img, **kwargs)
+        Face.objects.filter(pk=face.pk).update(**dict(zip(('box_left', 'box_top', 'box_right', 'box_bottom'), box)))
+        face.refresh_from_db()
+        return face
+
+    def _image_row(self, width=3024, height=4032):
+        directory, _ = Directory.objects.get_or_create(dir_path='/photos/portrait_test')
+        ImageFile.objects.bulk_create([ImageFile(
+            filename='/photos/portrait_test/p.jpg', directory=directory, thumbnail_small="",
+            width=width, height=height, pixel_hash='phash', file_hash='pfhash', dateTakenUTC=0, orientation=1,
+        )])
+        return ImageFile.objects.get(filename='/photos/portrait_test/p.jpg')
+
+    def _box(self, face):
+        return (face.box_left, face.box_top, face.box_right, face.box_bottom)
+
+    def _old_rule_would_delete(self, box, img):
+        """The check before 2027-01-01: doesn't fit inside the photo, does
+        fit inside the swapped frame."""
+        l, t, r, b = box
+        fits_current = (0 <= l < r <= img.width) and (0 <= t < b <= img.height)
+        fits_swapped = (0 <= l < r <= img.height) and (0 <= t < b <= img.width)
+        return not fits_current and fits_swapped
+
     def test_geometrically_invalid_face_is_deleted_not_crashed(self):
         img = make_image()
-        stale_face = make_face(
-            img,
-            box_left=img.width + 500,
-            box_top=1,
-            box_right=img.width + 700,
-            box_bottom=40,
-        )
+        stale_face = self._face_with_stored_box(img, (img.width + 500, 1, img.width + 700, 40))
 
         self.extractor.update_list_of_no_matching_detects([stale_face])
 
         self.assertFalse(Face.objects.filter(pk=stale_face.pk).exists())
 
-    def test_recoverable_out_of_bounds_face_is_clamped_and_kept(self):
+    def test_a_box_that_doesnt_reach_the_photo_is_deleted_on_whichever_side(self):
+        img = make_image()  # 800 x 286
+        w, h = img.width, img.height
+        for side, box in {
+            'left of it': (-300, 10, -1, 60), 'above it': (10, -200, 60, -1),
+            'right of it': (w, 10, w + 60, 60), 'below it': (10, h, 60, h + 60),
+        }.items():
+            with self.subTest(side):
+                face = self._face_with_stored_box(img, box)
+                self.extractor.update_list_of_no_matching_detects([face])
+                self.assertFalse(Face.objects.filter(pk=face.pk).exists())
+
+    def test_a_box_past_the_edge_is_kept_as_it_is(self):
         img = make_image()
-        face = make_face(
-            img,
-            box_left=1,
-            box_top=1,
-            box_right=img.width + 50,  # slightly over -- should just clamp
-            box_bottom=40,
-        )
+        face = make_face(img, box_left=1, box_top=1, box_right=img.width + 50, box_bottom=40)
 
         self.extractor.update_list_of_no_matching_detects([face])
 
         face.refresh_from_db()
-        self.assertEqual(face.box_right, img.width)
+        self.assertEqual(self._box(face), (1, 1, img.width + 50, 40))  # used to be cut to img.width
         self.assertTrue(face.reencoded)
+        self.assertEqual(list(face.face_encoding_512), [float(v) for v in settings.NON_DETECTED_FACE_ENCODING])
 
-    def test_box_that_only_fits_swapped_dimensions_is_deleted(self):
-        """A box that doesn't fit the image's current (w, h) at all, but
-        does fit the swapped (h, w) -- the signature of a face whose
-        coordinates were computed against the wrong (unrotated) dimensions
-        by the pre-fix decode-path disagreement -- must be deleted even
-        though clamping alone wouldn't necessarily make it degenerate."""
-        img = make_image()  # width=800, height=286
-        self.assertGreater(img.width, img.height)
-        face = make_face(
-            img,
-            box_left=1, box_top=1,
-            box_right=200,  # fits both width interpretations
-            box_bottom=500,  # > img.height (286), but < img.width (800): only fits swapped
-        )
+    def test_a_box_past_the_left_and_top_edges_is_kept_as_it_is(self):
+        img = make_image()
+        kps = [-10.0, 5.0, 20.0, 5.0, 5.0, 20.0, -8.0, 35.0, 18.0, 35.0]
+        face = make_face(img, box_left=-30, box_top=-20, box_right=40, box_bottom=50, kps=list(kps))
+
+        self.extractor.update_list_of_no_matching_detects([face])
+
+        face.refresh_from_db()
+        self.assertEqual(self._box(face), (-30, -20, 40, 50))
+        self.assertEqual(list(face.kps), kps)  # still paired with the box it came with
+
+    # Prod face 1492647: a portrait 3024 x 4032 photo, the box 225 px (61%
+    # of its width) past the right edge, so even its centre is outside the
+    # photo; its landmarks are inside it.
+    CUT_OFF_BOX = (2879, 2290, 3249, 2904)
+    CUT_OFF_KPS = [2960.0, 2500.0, 3010.0, 2500.0, 2985.0, 2600.0, 2965.0, 2700.0, 3005.0, 2700.0]
+
+    def test_a_named_face_cut_off_by_the_right_edge_of_a_portrait_photo_is_kept(self):
+        # AUDIT.md M13: it fits the swapped (landscape) frame, so the old
+        # check deleted it, name and all, whenever the scan couldn't find it
+        # again.
+        img = self._image_row()
+        person = make_person('Cut Off Person')
+        box = self.CUT_OFF_BOX
+        self.assertTrue(self._old_rule_would_delete(box, img), "test assumption")
+        self.assertGreater((box[0] + box[2]) / 2, img.width, "test assumption: the box's centre is past the edge")
+        face = make_face(img, declared_name=person, kps=list(self.CUT_OFF_KPS),
+                         **dict(zip(('box_left', 'box_top', 'box_right', 'box_bottom'), box)))
+
+        self.extractor.update_list_of_no_matching_detects([face])
+
+        face.refresh_from_db()
+        self.assertEqual(face.declared_name_id, person.id)
+        self.assertEqual(self._box(face), box)
+        self.assertEqual(list(face.kps), self.CUT_OFF_KPS)
+
+    def test_without_landmarks_the_box_centre_decides(self):
+        # The same box with no landmarks to go by: its centre is outside the
+        # photo and inside the swapped frame, so it's taken as stale.
+        img = self._image_row()
+        face = make_face(img, **dict(zip(('box_left', 'box_top', 'box_right', 'box_bottom'), self.CUT_OFF_BOX)))
 
         self.extractor.update_list_of_no_matching_detects([face])
 
         self.assertFalse(Face.objects.filter(pk=face.pk).exists())
+
+    def test_landmarks_past_the_edge_dont_make_a_box_stale_on_their_own(self):
+        # Prod face 1322312: a 1280 x 720 photo, a big face cut off by the
+        # bottom edge -- box centre inside the photo, landmarks' centre below
+        # it. The old check deleted it (it fits the swapped frame).
+        img = self._image_row(1280, 720)
+        box = (75, 621, 218, 817)
+        kps = [110.0, 730.0, 180.0, 730.0, 145.0, 745.0, 115.0, 760.0, 175.0, 760.0]
+        self.assertTrue(self._old_rule_would_delete(box, img), "test assumption")
+        face = make_face(img, kps=list(kps), **dict(zip(('box_left', 'box_top', 'box_right', 'box_bottom'), box)))
+
+        self.extractor.update_list_of_no_matching_detects([face])
+
+        face.refresh_from_db()
+        self.assertEqual(self._box(face), box)
+
+    def test_a_face_cut_off_by_the_bottom_edge_is_kept_even_though_it_fits_the_swapped_frame(self):
+        # The box the old test of the swapped-frame check used: its centre
+        # (100, 250) is inside this 800 x 286 photo, so it's a face running
+        # off the bottom, not a box measured in the wrong frame.
+        img = make_image()
+        box = (1, 1, 200, 500)
+        self.assertTrue(self._old_rule_would_delete(box, img), "test assumption")
+        face = self._face_with_stored_box(img, box)
+
+        self.extractor.update_list_of_no_matching_detects([face])
+
+        face.refresh_from_db()
+        self.assertEqual(self._box(face), box)
+
+    def test_box_measured_in_the_swapped_frame_is_deleted(self):
+        """A box whose centre, and its landmarks' centre, are outside the
+        image's current (w, h) but inside the swapped (h, w) -- the
+        signature of a face whose coordinates were computed against the
+        wrong (unrotated) dimensions by the pre-fix decode-path
+        disagreement -- must be deleted."""
+        for img, box, kps in (
+            (make_image(), (1, 300, 200, 700), None),  # 800 x 286: centre (100, 500)
+            (make_image(), (1, 300, 200, 700), [80.0, 480.0, 120.0, 480.0, 100.0, 500.0, 85.0, 520.0, 115.0, 520.0]),
+            (self._image_row(286, 800), (300, 1, 700, 200), None),  # centre (500, 100)
+        ):
+            with self.subTest(size=(img.width, img.height), kps=kps is not None):
+                face = self._face_with_stored_box(img, box)
+                if kps:
+                    Face.objects.filter(pk=face.pk).update(kps=kps)
+                    face.refresh_from_db()
+                self.extractor.update_list_of_no_matching_detects([face])
+                self.assertFalse(Face.objects.filter(pk=face.pk).exists())
 
     def test_unreencoded_face_on_rotated_image_is_deleted_even_if_in_bounds(self):
         """An orientation 6/8 face that has never been successfully
@@ -1432,8 +1628,7 @@ class UpdateListOfNoMatchingDetectsTests(TestCase):
         must not apply to orientations where no width/height swap is
         possible -- an in-bounds, unreencoded face on an orientation-1
         image is just legitimately not yet re-matched, not stale data, and
-        should be kept (clamped/marked reencoded like any other kept
-        face)."""
+        should be kept (marked reencoded like any other kept face)."""
         img = make_image()
         ImageFile.objects.filter(pk=img.pk).update(orientation=1)
         img.refresh_from_db()

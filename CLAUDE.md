@@ -325,12 +325,53 @@ the dated write-up elsewhere in this file (search for a distinctive word from th
     are pending - detecting then would match new detections against faces in the other rotation.
   - The bulk action refuses only a confirm that's finished (confirmed, faces moved there); an
     undone image can be committed again at once. Dispatch of the job is on commit, for images
-    left pending. A box that ran past the photo's edge is trimmed there by a correction, so an
-    undo brings it back trimmed (46 of 11,101 faces on corrected prod photos overhang; landmarks
-    come back exact to float rounding). A rolled-back prod check of 75 photos / 957 faces: every
-    face back after undo + redo except that trimmed case; ~0.12 s per photo.
+    left pending. (A box that ran past the photo's edge used to be trimmed there by a
+    correction and come back trimmed; no longer, see the next entry.) A rolled-back prod check of
+    75 photos / 957 faces: every face back after undo + redo except that trimmed case; ~0.12 s
+    per photo.
   - Tests: `api/tests/test_rotation_undo.py`, `face_manager/tests/test_rotation_undo.py`.
     Deploy: migrate, gunicorn HUP, Celery worker restart.
+- **Face boxes aren't cut at the photo's edge (2027-01-01, dev_facewire AUDIT.md F3/M13/L28,
+  user's call).** A photo face's box is what the detector found, on every side. It used to be
+  cut at the left/top (`Face.save()` refused a negative value there), so every face running off
+  those edges lost part of its box (on prod, at least 2,821 boxes at 0 have a landmark past that
+  edge); a rotation correction cut whatever overhang a turn moved onto the left/top, and an undo
+  brought it back cut; and the face scan clamped all four sides of a face it found again, so a
+  confirmed rotation's rescan re-cut them. Boxes already cut stay cut until the scan re-detects
+  their photo.
+  - **`Face.save()`** (photo faces): the box may run past any edge but must reach the photo
+    (`face_manager.models.box_overlaps_photo`: edges are pixel positions, so a box that passes
+    still passes after any quarter turn - `test_uncut_boxes.py` checks every small box). Checked
+    when a save inserts the face or names a box column in `update_fields` (the face scan, the
+    correction), **not on a plain `save()` of an existing face** - that's how review actions save
+    (`associate_person`), and one prod face (1080319, `.ignore`) has a box entirely below its
+    photo. **Video faces keep the old rule** (nothing negative, no size check): 1,329 video boxes
+    on prod run past `VideoFile.width/height`, which they aren't measured in.
+  - `rotation_correction.apply_rotation_correction` doesn't clamp, and sets the image's new
+    width/height *before* moving its faces (their boxes are checked against it).
+  - Face scan: `add_new_face`, `update_existing_face_to_insightface` and
+    `update_list_of_no_matching_detects` store the box as found; `relative_size` is the whole
+    face's. **`update_list_of_no_matching_detects`'s "measured in the swapped frame" delete
+    (M13)** used to fire when a box didn't fit inside the photo but fit the swapped frame - true
+    of a real face cut off by the right/bottom edge of a portrait photo (270 faces on prod, 20
+    named; none deleted yet). Now only when the box's centre, and its landmarks' centre if it has
+    landmarks, are outside the photo and inside the swapped frame: 4 faces on prod, none named.
+  - **Rotation Review dispatch (L28):** if `correct_image_rotation_ids_task.delay` (or the lookup
+    before it) fails once a commit/undo is saved - Redis down - it's logged and left to the
+    hourly sweep (`face_manager.correct_image_rotation`, which has never had to catch one since
+    2026-11-06; keep it, it's the recourse for this and for a worker dying mid-job, since tasks
+    aren't acks_late). It used to turn the saved change into a 500, and the client's retry got
+    no undo token.
+  - Checked on prod (rolled back, 2027-01-01): 97 corrected photos (every one with a face past an
+    edge, plus 60 random) undone and redone, all 296 faces back exactly (38 of them past an edge
+    while undone), median 0.115 s per photo; the new stale rule on all 275 faces any version of
+    it flags: 4 deleted, none changed; stored vs decoded size on 250 random photos with faces: 0
+    mismatches. **The check's rolled-back deletes wrote 4 "Deleting Face ..." lines to prod's
+    `picasa_important.log` at 11:07:07-09 (faces 1080319, 1484019, 1496992, 1503795) - those
+    faces were not deleted.**
+  - Tests: `face_manager/tests/test_uncut_boxes.py` (incl. the real detector on a photo cropped
+    so its face runs off the left edge), the edge classes in `test_face_extraction.py`,
+    `api/tests/test_rotation_undo.py`'s `Dispatch*` classes.
 - **Session status snapshot (2026-11-09/10) -- several threads in progress at once, noted here so
   they're not lost.** Search "box clamping without kps consistency" and "centroid check, not
   per-point" for the full write-ups behind the constraint-related items below.

@@ -33,6 +33,21 @@ def face_highlight_path(instance, filename):
     first_dir = filename[:1]
     return f"face_highlights/{first_dir}/{filename}"
 
+
+BOX_COLUMNS = ('box_left', 'box_top', 'box_right', 'box_bottom')
+
+
+def box_overlaps_photo(left, top, right, bottom, width, height):
+    """A photo face's box may run past any edge of the photo (a face cut off
+    by the edge keeps the box the detector found), but it must reach at least
+    one pixel of the photo. Box edges are pixel positions, as
+    rotation_correction_geometry.transform_box treats them: the box covers
+    columns left..right and rows top..bottom, the photo 0..width-1 and
+    0..height-1. Measured that way a box that passes still passes after any
+    quarter turn (face_manager/tests/test_uncut_boxes.py checks it), so moving
+    faces into or out of a rotation correction can never trip it."""
+    return right >= 0 and bottom >= 0 and left <= width - 1 and top <= height - 1
+
 def get_default_blank_person():
     
     # Get the blank face name person, or create if they don't
@@ -540,6 +555,11 @@ class Face(models.Model):
             # margin before committing to it: 99.8% still caught even at
             # a deliberately-small, artificial 800px offset (real
             # corruption was thousands of pixels off).
+            #
+            # Since 2027-01-01 (AUDIT.md F3) a photo face's box isn't cut
+            # at the edge any more, so a new box runs past it with its kps
+            # and the check holds as written; the box_left/box_top = 0
+            # relaxation still covers the boxes cut before then.
             models.CheckConstraint(
                 condition=(
                     models.Q(kps__isnull=True) |
@@ -578,23 +598,37 @@ class Face(models.Model):
             raise ValidationError(f'Box bottom ({self.box_bottom}) must be larger value than box top ({self.box_top}) ')
         if self.box_right <= self.box_left:
             raise ValidationError(f'Box right ({self.box_right}) must be larger value than box left ({self.box_left})')
-        # Get the source media's height and width -- exactly one of
-        # source_image_file/source_video_file is set (see Meta.constraints).
+        # Exactly one of source_image_file/source_video_file is set (see
+        # Meta.constraints).
         if self.source_video_file_id is not None:
-            img_h = self.source_video_file.height
-            img_w = self.source_video_file.width
+            # Video faces keep the old rule: nothing negative. Their boxes
+            # aren't measured in VideoFile.width/height (1,329 of them on
+            # prod, 2027-01-01, run past it), so there's no photo-size check.
+            for column in BOX_COLUMNS:
+                if getattr(self, column) < 0:
+                    raise ValidationError(f"{column} {getattr(self, column)} is < 0")
         else:
-            img_h = self.source_image_file.height
-            img_w = self.source_image_file.width
-
-        if self.box_top < 0:
-            raise ValidationError(f"Box top {self.box_top} is < 0")
-        if self.box_left < 0:
-            raise ValidationError(f"Box left {self.box_left} is < 0")
-        if self.box_bottom < 0:
-            raise ValidationError(f"Box bottom {self.box_bottom} is off the edge of the photo {img_h}")
-        if self.box_right < 0:
-            raise ValidationError(f"Box right {self.box_right} is off the edge of the photo {img_w}")
+            # A photo face's box is what the detector found, and may run past
+            # any edge (2027-01-01, AUDIT.md F3: it used to be cut at the left
+            # and top, and a rotation moved a right/bottom overhang there).
+            # It must still reach the photo. Checked when the save inserts
+            # the face or names a box column in update_fields -- how the
+            # code that computes a box saves it (the face scan, the rotation
+            # correction) -- but not on a plain save() of an existing face:
+            # that's how review actions save (associate_person), and they
+            # mustn't trip over a box stored before the check existed (one
+            # photo face on prod, 1080319, lies entirely below its photo).
+            update_fields = kwargs.get('update_fields')
+            if update_fields is None:
+                writes_new_box = self._state.adding
+            else:
+                writes_new_box = any(column in update_fields for column in BOX_COLUMNS)
+            image = self.source_image_file
+            if writes_new_box and image.width and image.height and not box_overlaps_photo(
+                    self.box_left, self.box_top, self.box_right, self.box_bottom, image.width, image.height):
+                raise ValidationError(
+                    f"Box ({self.box_left}, {self.box_top}, {self.box_right}, {self.box_bottom}) "
+                    f"doesn't reach the {image.width}x{image.height} photo")
 
         # .path (not .file.name) deliberately -- .path resolves the
         # filesystem path via the storage backend with no file I/O at

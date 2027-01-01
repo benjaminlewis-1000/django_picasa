@@ -3,7 +3,7 @@
 from django.conf import settings
 from django.db.models import F, Q
 from django.db.models.expressions import RawSQL
-from face_manager.models import Person, Face
+from face_manager.models import Person, Face, box_overlaps_photo
 from face_manager.safe_save import face_snapshot, save_face_if_unchanged
 from face_manager import reencode_backoff, video_geometry
 from filepopulator.models import ImageFile, below_collection_floor, image_rotation_lock_name
@@ -682,13 +682,34 @@ class FaceExtractor(object):
             #     happens to still fit the current dimensions.
             # Signal 2 only applies to orientation 6/8, since no
             # width/height swap is possible for orientation 1/3 -- a stale
-            # box there is instead caught by the degenerate-after-clamp
+            # box there is instead caught by the doesn't-reach-the-photo
             # check below.
-            fits_current = (0 <= orig_left < orig_right <= img_w) and (0 <= orig_top < orig_bottom <= img_h)
-            fits_swapped = (0 <= orig_left < orig_right <= img_h) and (0 <= orig_top < orig_bottom <= img_w)
+            #
+            # Signal 1 goes by where the face's middle is (2027-01-01,
+            # AUDIT.md M13). It used to ask whether the whole box fit
+            # inside, so a real face cut off by the right or bottom edge --
+            # whose box runs past it, as the detector found it -- counted as
+            # "doesn't fit", and on a portrait photo it often fit the
+            # swapped frame, so it was deleted, name and all (270 faces on
+            # prod qualified, 20 named; a median of 3% of the box past the
+            # edge). Now a box counts as measured in the swapped frame only
+            # when its centre -- and its landmarks' centre, if it has
+            # landmarks -- lie outside the photo but inside the swapped
+            # frame: 4 faces on prod, none named. (The box centre alone
+            # would still delete prod face 1492647, 61% of its width past
+            # the right edge with its landmarks inside the photo; the
+            # landmarks alone, 3 faces cut off at the bottom whose box
+            # centre is inside it.)
+            def middle_looks_swapped(x, y):
+                return not (0 <= x <= img_w and 0 <= y <= img_h) and (0 <= x <= img_h and 0 <= y <= img_w)
+
+            looks_swapped = middle_looks_swapped((orig_left + orig_right) / 2, (orig_top + orig_bottom) / 2)
+            if looks_swapped and face_obj.kps:
+                looks_swapped = middle_looks_swapped(
+                    sum(face_obj.kps[0::2]) / 5, sum(face_obj.kps[1::2]) / 5)
             untrusted_orientation = orientation in (6, 8) and not face_obj.reencoded
 
-            if (not fits_current and fits_swapped) or untrusted_orientation:
+            if looks_swapped or untrusted_orientation:
                 settings.LOGGER.error(
                     f"Deleting Face {face_obj.id} on {face_obj.source_image_file.filename}: "
                     f"its stored box ({orig_left}, {orig_top}, {orig_right}, {orig_bottom}) is "
@@ -700,38 +721,33 @@ class FaceExtractor(object):
                 face_obj.delete()
                 continue
 
-            face_obj.set_embedding('face_encoding_512', settings.NON_DETECTED_FACE_ENCODING)
-            face_obj.box_left = np.max((0, int(orig_left)))
-            face_obj.box_top = np.max((0, int(orig_top)))
-            face_obj.box_right = np.min((int(orig_right), img_w))
-            face_obj.box_bottom = np.min((int(orig_bottom), img_h))
-
-            # Regression fix: even after the checks above, clamping each
-            # coordinate independently (rather than rejecting the box
-            # outright) can still produce a degenerate box in edge cases
-            # not caught by either signal (e.g. orientation 1/3, where no
-            # width/height swap is possible but a box can still be stale
-            # for other reasons). Keep this as a final safety net so
-            # Face.save()'s ValidationError can never again crash and abort
-            # the entire scheduled run the way it used to via
+            # A box that doesn't reach the photo at all is stale for some
+            # other reason (e.g. orientation 1/3, where no width/height swap
+            # is possible). This used to be found by clamping the box into
+            # the photo and seeing if anything was left -- the same test,
+            # minus the clamp -- and deleting it keeps Face.save()'s
+            # ValidationError from ever again crashing and aborting the
+            # entire scheduled run the way it used to via
             # face_manager.tasks.process_faces()'s bare `except:`.
-            if face_obj.box_right <= face_obj.box_left or face_obj.box_bottom <= face_obj.box_top:
+            if not box_overlaps_photo(orig_left, orig_top, orig_right, orig_bottom, img_w, img_h):
                 settings.LOGGER.error(
                     f"Deleting Face {face_obj.id} on {face_obj.source_image_file.filename}: "
-                    f"its stored box ({face_obj.box_left}, {face_obj.box_top}, "
-                    f"{face_obj.box_right}, {face_obj.box_bottom}) doesn't fit the image's "
-                    f"current dimensions ({img_w}x{img_h}) even after clamping."
+                    f"its stored box ({orig_left}, {orig_top}, {orig_right}, {orig_bottom}) "
+                    f"doesn't reach the image's current dimensions ({img_w}x{img_h})."
                 )
                 print(f"Deleting geometrically-invalid stale Face {face_obj.id}")
                 face_obj.delete()
                 continue
 
+            # The box is left as it is (2027-01-01, AUDIT.md F3): it used to
+            # be clamped into the photo, cutting a face that ran past the
+            # edge and leaving its kps, untouched, paired with a different
+            # box (see _kps_matches_box's docstring).
+            face_obj.set_embedding('face_encoding_512', settings.NON_DETECTED_FACE_ENCODING)
             face_obj.reencoded = True
             # Only what this changes (audit item H2) -- see
             # update_existing_face_to_insightface().
-            face_obj.save(update_fields=[
-                'face_encoding_512', 'box_left', 'box_top', 'box_right', 'box_bottom', 'reencoded',
-            ])
+            face_obj.save(update_fields=['face_encoding_512', 'reencoded'])
 
     def update_existing_face_to_insightface(self, existing_face, new_data, img_numpy=None):
 
@@ -746,9 +762,6 @@ class FaceExtractor(object):
             existing_face.box_right, existing_face.box_bottom]], dtype=torch.float)
         check_iou = float(self.iou_function(dt_box, ex_box)[0][0])
 
-        img_h = existing_face.source_image_file.height
-        img_w = existing_face.source_image_file.width
-
         if check_iou < self.IOU_thresh:
             raise ValueError(f"IOU between the existing and new faces was less than the IOU " + \
                 f"threshold of {self.IOU_thresh}. Please check whether this was in error.")
@@ -760,11 +773,11 @@ class FaceExtractor(object):
         new_embedding = new_data['embedding']
         assert len(new_embedding) == 512
 
-        new_left, new_top, new_right, new_bottom = new_data['bbox']
-        new_left = np.max((0, int(new_left)))
-        new_top = np.max((0, int(new_top)))
-        new_right = np.min((int(new_right), img_w))
-        new_bottom = np.min((int(new_bottom), img_h))
+        # The box the detector found, not cut at the photo's edge
+        # (2027-01-01, AUDIT.md F3 -- this used to clamp all four sides into
+        # the photo, so a confirmed rotation's rescan re-cut every face it
+        # re-found at an edge). Same as add_new_face().
+        new_left, new_top, new_right, new_bottom = (int(v) for v in new_data['bbox'])
         assert new_left < new_right
         assert new_top < new_bottom
 
@@ -864,22 +877,16 @@ class FaceExtractor(object):
         # detector produced them together, with zero constraint changes
         # needed on this side.
         #
-        # box_left/box_top: MUST stay clamped to >=0 -- Face.save()
-        # itself unconditionally rejects a negative value here
-        # (ValidationError, not bypassable), unlike the right/bottom
-        # sides which have no such floor. A kps point can still
-        # legitimately be negative on this side (the true detected
-        # position really was off-frame) even though the stored box
-        # can't be -- face_kps_within_box_margin's CENTROID-based design
-        # (Face.Meta.constraints, same file as this comment's own
-        # module) absorbs this naturally: the other 4 points pull the
-        # 5-point average back toward the box even when one point is
-        # negative, with no box-position-conditional logic needed at
-        # all (an earlier version of this fix needed exactly that, and
-        # it was a real, narrower blind spot -- see that constraint's
-        # own comment for the full history).
-        bb_l = np.max((0, int(bb_l)))
-        bb_t = np.max((0, int(bb_t)))
+        # box_left/box_top: since 2027-01-01 (AUDIT.md F3) not clamped
+        # either. They used to be clamped to >=0 because Face.save()
+        # refused a negative value there, which cut every face running
+        # off the photo's left or top edge (on prod, at least 2,821 boxes
+        # at 0 have a landmark past that edge). Face.save() now only asks
+        # that a photo face's box reach the photo (box_overlaps_photo).
+        # relative_size below is therefore the face's real size, not the
+        # size of the part left inside the photo.
+        bb_l = int(bb_l)
+        bb_t = int(bb_t)
         bb_r = int(bb_r)
         bb_b = int(bb_b)
 

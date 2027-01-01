@@ -57,10 +57,17 @@ class FaceKpsWithinBoxConstraintTests(TestCase):
     production rows unable to validate -- every one individually
     confirmed as a real, legitimate face (not corruption), split 79%
     edge-of-frame and 21% extreme-pose. The combination here covers all
-    63 with zero remaining exceptions."""
+    63 with zero remaining exceptions.
+
+    Since 2027-01-01 a photo face's box isn't cut at the edge (AUDIT.md F3)
+    and Face.save() checks it reaches the photo, so these real production
+    coordinates need a photo row their size (the 800 x 286 fixture file
+    stands in for the pixels, which nothing here reads)."""
 
     def setUp(self):
         self.image = make_image()
+        ImageFile.objects.filter(pk=self.image.pk).update(width=4032, height=3024)
+        self.image.refresh_from_db()
 
     def test_kps_wildly_outside_box_is_rejected(self):
         with self.assertRaises(IntegrityError):

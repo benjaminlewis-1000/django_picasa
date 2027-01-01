@@ -244,8 +244,7 @@ class MoveFacesBothWaysTests(TestCase):
         if turn is None:
             return box, kps
         w, h = _size_at(self.w, self.h, from_deg)
-        new_box = transform_box(*box, w, h, turn)
-        return (max(0, new_box[0]), max(0, new_box[1]), new_box[2], new_box[3]), transform_kps(kps, w, h, turn)
+        return transform_box(*box, w, h, turn), transform_kps(kps, w, h, turn)
 
     def assert_faces_at(self, degrees):
         self.reload()
@@ -357,35 +356,38 @@ class MoveFacesBothWaysTests(TestCase):
         crops = self.extractor.get_square_face_img.call_args_list
         self.assertEqual([call.args[2].shape[:2] for call in crops], [(self.w, self.h), (self.h, self.w)])
 
-    def test_a_box_clamped_at_the_edge_comes_back_within_a_pixel(self):
-        # apply clamps a box that ran past the image edge (see
-        # test_rotation_correction.py); that one pixel can't come back.
+    def test_a_box_on_the_edge_comes_back_exactly(self):
+        # Its right edge sits on the image's width, which a 90-degree turn
+        # maps to top=-1; that used to be clamped to 0 and come back a pixel
+        # off (AUDIT.md F3).
         edge = make_face(self.image, declared_name=self.person, box_left=5, box_top=5,
                          box_right=self.w, box_bottom=25, kps=list(KPS))
         self.confirm(90.0)
         self.run_job()
+        edge.refresh_from_db()
+        self.assertEqual(edge.box_top, -1)
         self.undo()
         self.run_job()
         edge.refresh_from_db()
-        self.assertGreaterEqual(min(edge.box_left, edge.box_top), 0)
-        for got, want in zip(_box(edge), (5, 5, self.w, 25)):
-            self.assertLessEqual(abs(got - want), 1)
+        self.assertEqual(_box(edge), (5, 5, self.w, 25))
         self.assertEqual(list(edge.kps), KPS)
 
-    def test_a_box_past_the_edge_comes_back_trimmed_at_the_edge(self):
+    def test_a_box_past_the_edge_comes_back_exactly(self):
         # Seen on prod (face 1528689: right edge 23 px past a 4608 px wide
-        # photo). The correction trims the overhang at 0, so it's gone for
-        # good; the landmarks are untouched by that and come back exactly.
+        # photo). A 180-degree turn puts the overhang on the left; it used to
+        # be cut there, and an undo brought the box back trimmed at the edge.
         kps = [float(self.w - 30), 20.0, float(self.w - 10), 20.0, float(self.w - 20), 30.0,
                float(self.w - 28), 45.0, float(self.w - 12), 45.0]
         over = make_face(self.image, declared_name=self.person, box_left=self.w - 40, box_top=5,
                          box_right=self.w + 23, box_bottom=60, kps=list(kps))
         self.confirm(180.0)
         self.run_job()
+        over.refresh_from_db()
+        self.assertEqual(over.box_left, -24)
         self.undo()
         self.run_job()
         over.refresh_from_db()
-        self.assertEqual(_box(over), (self.w - 40, 5, self.w - 1, 60))
+        self.assertEqual(_box(over), (self.w - 40, 5, self.w + 23, 60))
         self.assertEqual(list(over.kps), kps)
 
     def test_nothing_to_do_when_the_faces_are_already_there(self):
